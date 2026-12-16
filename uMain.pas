@@ -37,6 +37,10 @@ const
   MARK_BP = 1;    { 중단점 마커 번호 }
   MARK_EXEC = 2;  { 현재 실행 줄 마커 번호 }
 
+  ID_TIMER_DBG = 9001;      { 디버거 응답 워치독 타이머 }
+  DBG_DRAIN_MAX = 200;      { 한 번의 메시지에서 처리할 디버거 출력 줄 상한 }
+  DBG_WATCH_MS = 10000;     { 이 시간 동안 응답이 없으면 출력창에 안내 }
+
   SS_CENTERIMAGE_ = $200;
 
 type
@@ -64,6 +68,11 @@ type
     Text, Path: UnicodeString;
     Sev: Integer;              { 0 일반, 1 참고, 2 경고, 3 오류 }
     Line, Col: Integer;
+  end;
+
+  TPdbCmd = record
+    Cmd: UnicodeString;
+    Kind: Integer;             { 0 일반, 1 where 수집, 2 변수 수집 }
   end;
 
 var
@@ -107,9 +116,14 @@ var
   DbgExecLine: Integer = 0;
   DbgDriver: UnicodeString = '';   { 'gdb' 또는 'pdb' }
   PdbStarting: Boolean = False;    { pdb 초기 중단(첫 줄)을 무시하기 위한 표시 }
+  PdbReady: Boolean = False;       { pdb 첫 프롬프트를 받았음 (그 전에는 명령 전송 금지) }
+  PdbAwaitingPrompt: Boolean = False; { 명령을 보내고 프롬프트 경계를 기다리는 중 }
   PdbCollect: Integer = 0;         { pdb 응답 수집 상태: 0 없음, 1 where, 2 변수 }
   PdbVarsShown: Boolean = False;
   PdbFrameLevel: Integer = 0;
+  PdbCmdQueue: array of TPdbCmd;
+  DbgLastTick: QWord = 0;          { 마지막 디버거 출력/명령 시각 }
+  DbgWatchWarned: Boolean = False;
   hMenuMain: HMENU = 0;
   PackOutPath: UnicodeString;
   BuildStartTick: QWord;
@@ -993,6 +1007,14 @@ begin
   SendMessageW(hOut, LB_ADDSTRING, 0, LPARAM(n));
 end;
 
+{ 출력창을 즉시 다시 그린다. 뒤이어 UI가 오래 걸리는 일을 해도
+  방금 찍은 안내 줄이 화면에 보이게 하기 위함이다. }
+procedure FlushOut;
+begin
+  ScrollOutToEnd;
+  UpdateWindow(hOut);
+end;
+
 procedure ClearOut;
 begin
   SetLength(OutLines, 0);
@@ -1431,8 +1453,81 @@ end;
 
 procedure SendDbg(const Cmd: UnicodeString);
 begin
+  DbgLastTick := GetTickCount64;
+  DbgWatchWarned := False;
   if not SendDebugLine(Cmd) then
     AddOut('디버거에 명령을 보낼 수 없습니다: ' + Cmd, 3);
+end;
+
+{ pdb 명령은 프롬프트 경계를 확인한 뒤 하나씩만 보낸다.
+  첫 프롬프트 전에 break/continue 를 미리 밀어 넣거나, where/변수 수집
+  명령을 한꺼번에 보내면 응답 경계가 섞여 상태 기계가 멈출 수 있다. }
+procedure TrySendNextPdbCmd;
+var
+  i: Integer;
+  item: TPdbCmd;
+begin
+  if (not DbgActive) or (DbgDriver <> 'pdb') or (not PdbReady) or
+    PdbAwaitingPrompt or (Length(PdbCmdQueue) = 0) then
+    Exit;
+  item := PdbCmdQueue[0];
+  for i := 0 to High(PdbCmdQueue) - 1 do
+    PdbCmdQueue[i] := PdbCmdQueue[i + 1];
+  SetLength(PdbCmdQueue, Length(PdbCmdQueue) - 1);
+  if item.Kind = 1 then
+    PdbCollect := 1
+  else if item.Kind = 2 then
+    PdbCollect := 2;
+  PdbAwaitingPrompt := True;
+  SendDbg(item.Cmd);
+end;
+
+procedure QueuePdbCmd(const Cmd: UnicodeString; Kind: Integer = 0);
+begin
+  SetLength(PdbCmdQueue, Length(PdbCmdQueue) + 1);
+  PdbCmdQueue[High(PdbCmdQueue)].Cmd := Cmd;
+  PdbCmdQueue[High(PdbCmdQueue)].Kind := Kind;
+  TrySendNextPdbCmd;
+end;
+
+{ 아직 보내지 않은 큐 명령 중 접두사가 맞는 것을 제거한다
+  (프롬프트 대기 중 중단점을 해제했을 때 뒤늦게 걸리지 않게) }
+procedure RemoveQueuedPdbCmds(const Prefix: UnicodeString);
+var
+  i, j: Integer;
+begin
+  i := 0;
+  while i <= High(PdbCmdQueue) do
+    if Copy(PdbCmdQueue[i].Cmd, 1, Length(Prefix)) = Prefix then
+    begin
+      for j := i to High(PdbCmdQueue) - 1 do
+        PdbCmdQueue[j] := PdbCmdQueue[j + 1];
+      SetLength(PdbCmdQueue, Length(PdbCmdQueue) - 1);
+    end
+    else
+      Inc(i);
+end;
+
+{ 중단점 경로는 가능하면 대상 폴더 기준 상대 경로로 보낸다.
+  절대 경로의 공백/한글이 pdb break 명령 파싱과 인코딩에 끼는 일을 줄인다. }
+function PdbBreakPath(const Path: UnicodeString): UnicodeString;
+var
+  prefix: UnicodeString;
+begin
+  Result := StringReplace(Path, '\', '/', [rfReplaceAll]);
+  if DbgDir <> '' then
+  begin
+    prefix := StringReplace(DbgDir, '\', '/', [rfReplaceAll]) + '/';
+    if UnicodeCompareText(Copy(Result, 1, Length(prefix)), prefix) = 0 then
+      Result := Copy(Result, Length(prefix) + 1, MaxInt);
+  end;
+end;
+
+procedure StartDebugWatchdog;
+begin
+  DbgLastTick := GetTickCount64;
+  DbgWatchWarned := False;
+  SetTimer(hMain, ID_TIMER_DBG, 1000, nil);
 end;
 
 { 아직 디버거에 삽입되지 않은 중단점을 모두 삽입한다 }
@@ -1446,9 +1541,9 @@ begin
     begin
       Breakpoints[i].BpNo := -1;       { 삽입 응답 대기 }
       if DbgDriver = 'pdb' then
-        { pdb는 드라이브 문자 콜론과 헷갈리지 않게 슬래시 경로로 보낸다 }
-        SendDbg('break ' + StringReplace(Breakpoints[i].Path, '\', '/',
-          [rfReplaceAll]) + ':' + IntToStr(Breakpoints[i].Line))
+        { 상대 경로 우선, 슬래시 구분자 (드라이브 콜론/공백/한글 영향 축소) }
+        QueuePdbCmd('break ' + PdbBreakPath(Breakpoints[i].Path) + ':' +
+          IntToStr(Breakpoints[i].Line))
       else
         SendDbg('-break-insert ' + MiQuote(Breakpoints[i].Path + ':' +
           IntToStr(Breakpoints[i].Line)));
@@ -1477,9 +1572,11 @@ begin
   idx := FindBreakpoint(path, Line1);
   if idx >= 0 then
   begin
+    if DbgActive and (DbgDriver = 'pdb') then
+      RemoveQueuedPdbCmds('break ' + PdbBreakPath(path) + ':' + IntToStr(Line1));
     if DbgActive and DbgStopped and (Breakpoints[idx].BpNo > 0) then
       if DbgDriver = 'pdb' then
-        SendDbg('clear ' + IntToStr(Breakpoints[idx].BpNo))
+        QueuePdbCmd('clear ' + IntToStr(Breakpoints[idx].BpNo))
       else
         SendDbg('-break-delete ' + IntToStr(Breakpoints[idx].BpNo));
     for i := idx to High(Breakpoints) - 1 do
@@ -1508,13 +1605,15 @@ var
   i: Integer;
 begin
   if Length(Breakpoints) = 0 then Exit;
+  if DbgActive and (DbgDriver = 'pdb') then
+    RemoveQueuedPdbCmds('break ');
   if DbgActive and DbgStopped then
     if DbgDriver = 'pdb' then
     begin
       { pdb의 clear 단독 명령은 확인 질문을 하므로 번호별로 지운다 }
       for i := 0 to High(Breakpoints) do
         if Breakpoints[i].BpNo > 0 then
-          SendDbg('clear ' + IntToStr(Breakpoints[i].BpNo));
+          QueuePdbCmd('clear ' + IntToStr(Breakpoints[i].BpNo));
     end
     else
       SendDbg('-break-delete');          { 번호 없이 부르면 전체 삭제 }
@@ -1541,7 +1640,11 @@ begin
   DbgExecPath := '';
   DbgExecLine := 0;
   PdbStarting := False;
+  PdbReady := False;
+  PdbAwaitingPrompt := False;
   PdbCollect := 0;
+  SetLength(PdbCmdQueue, 0);
+  KillTimer(hMain, ID_TIMER_DBG);
   ResetBreakpointNumbers;
   RefreshDebugMarkers;
   UpdateStatus;
@@ -1553,7 +1656,10 @@ begin
   if not DbgActive then Exit;
   if DbgStopped then
     if DbgDriver = 'pdb' then
-      SendDbg('quit')
+    begin
+      SetLength(PdbCmdQueue, 0);       { 대기 중인 수집 명령은 버리고 바로 종료 }
+      SendDbg('quit');
+    end
     else
       SendDbg('-gdb-exit')
   else
@@ -1585,6 +1691,9 @@ begin
   DbgProf := ProfIdx;
   DbgTarget := Path;
   DbgDir := DirOf(Path);
+  AddOut('디버거 시작: ' + Profiles[ProfIdx].DebugExePath, 0);
+  AddOut('대상: ' + exe, 0);
+  FlushOut;
   if not StartDebugChannel(hMain,
     '"' + Profiles[ProfIdx].DebugExePath + '" --interpreter=mi2 --quiet', DbgDir, err) then
   begin
@@ -1597,8 +1706,7 @@ begin
   DbgExecPath := '';
   DbgExecLine := 0;
   ResetBreakpointNumbers;
-  AddOut('디버거 시작: ' + Profiles[ProfIdx].DebugExePath, 0);
-  AddOut('대상: ' + exe, 0);
+  StartDebugWatchdog;
   if Length(Breakpoints) = 0 then
     AddOut('중단점이 없습니다. 여백 클릭 또는 Ctrl+B로 중단점을 걸면 그 위치에서 멈춥니다.', 2);
   SendDbg('-gdb-set confirm off');
@@ -1624,8 +1732,18 @@ begin
   DbgProf := ProfIdx;
   DbgTarget := Path;
   DbgDir := DirOf(Path);
+  PdbStarting := True;                 { pdb가 첫 줄에서 멈추는 초기 중단은 무시 }
+  PdbReady := False;                   { 첫 프롬프트 전에는 명령을 보내지 않는다 }
+  PdbAwaitingPrompt := False;
+  PdbCollect := 0;
+  SetLength(PdbCmdQueue, 0);
+  AddOut('디버거 시작: ' + Profiles[ProfIdx].ExePath + ' -X utf8 -u -m pdb', 0);
+  AddOut('대상: ' + Path, 0);
+  FlushOut;                            { 프로세스 생성 전에 화면에 먼저 보인다 }
+  { -X utf8: 한국어 Windows의 cp949 기본 인코딩과 채널의 UTF-8 송수신을 맞춘다 }
   if not StartDebugChannel(hMain,
-    '"' + Profiles[ProfIdx].ExePath + '" -u -m pdb "' + Path + '"', DbgDir, err) then
+    '"' + Profiles[ProfIdx].ExePath + '" -X utf8 -u -m pdb "' + Path + '"',
+    DbgDir, err) then
   begin
     Msg(err, MB_OK or MB_ICONWARNING);
     Exit;
@@ -1635,15 +1753,14 @@ begin
   DbgStopped := False;
   DbgExecPath := '';
   DbgExecLine := 0;
-  PdbStarting := True;                 { pdb가 첫 줄에서 멈추는 초기 중단은 무시 }
-  PdbCollect := 0;
   ResetBreakpointNumbers;
-  AddOut('디버거 시작: ' + Profiles[ProfIdx].ExePath + ' -m pdb', 0);
-  AddOut('대상: ' + Path, 0);
+  StartDebugWatchdog;
+  AddOut('pdb 첫 프롬프트를 기다리는 중...', 1);
+  FlushOut;
   if Length(Breakpoints) = 0 then
     AddOut('중단점이 없습니다. 여백 클릭 또는 Ctrl+B로 중단점을 걸면 그 위치에서 멈춥니다.', 2);
-  SyncBreakpoints;
-  SendDbg('continue');
+  SyncBreakpoints;                     { 큐에만 넣고 프롬프트 후 하나씩 전송 }
+  QueuePdbCmd('continue');
   UpdateStatus;
   ScrollOutToEnd;
 end;
@@ -1669,10 +1786,10 @@ begin
       DbgStopped := False;
       DbgExecPath := '';
       DbgExecLine := 0;
-      PdbCollect := 0;
+      { PdbCollect는 프롬프트 경계에서 정리한다 (수집 명령이 큐 앞에 있을 수 있음) }
       RefreshDebugMarkers;
       if DbgDriver = 'pdb' then
-        SendDbg('continue')
+        QueuePdbCmd('continue')
       else
         SendDbg('-exec-continue');
       UpdateStatus;
@@ -1696,6 +1813,9 @@ begin
       MB_OK or MB_ICONINFORMATION);
     Exit;
   end;
+  AddOut('디버그 시작 준비 중: ' + Profiles[p].Name + ' (' +
+    Profiles[p].Debugger + ')', 1);
+  FlushOut;
   if not EnsureExe(p) then Exit;
   if Profiles[p].Debugger = 'pdb' then
   begin
@@ -1735,11 +1855,10 @@ begin
   DbgStopped := False;
   DbgExecPath := '';
   DbgExecLine := 0;
-  PdbCollect := 0;
   RefreshDebugMarkers;
   AddOut(Labels[Action], 1);
   if DbgDriver = 'pdb' then
-    SendDbg(PdbCmds[Action])
+    QueuePdbCmd(PdbCmds[Action])
   else
     SendDbg(GdbCmds[Action]);
   UpdateStatus;
@@ -1777,10 +1896,14 @@ var
   st: TMiStopped;
   vars: TMiVars;
   frames: TMiFrames;
-  i, no, p: Integer;
+  i, no, p, done: Integer;
 begin
-  while PopDebugLine(line) do
+  done := 0;
+  while (done < DBG_DRAIN_MAX) and PopDebugLine(line) do
   begin
+    Inc(done);
+    DbgLastTick := GetTickCount64;
+    DbgWatchWarned := False;
     if (line = '') or (line = '(gdb)') then
       Continue;
     if MiParseStopped(line, st) then
@@ -1885,6 +2008,9 @@ begin
     { 그 외 비동기 통지(=thread-group-added 등)는 무시 }
   end;
   ScrollOutToEnd;
+  { 상한까지 처리했으면 UI에 숨을 돌리고 나머지는 다음 메시지에서 처리 }
+  if DebugQueueCount > 0 then
+    PostMessageW(hMain, WM_DEBUG_LINES, 0, 0);
 end;
 
 { pdb 중단 시 지역 변수를 한 줄씩 찍게 하는 수집 명령.
@@ -1895,6 +2021,31 @@ const
     'repr(v)[:200].replace(chr(10), '' '')) ' +
     'for k, v in sorted(locals().items()) if not k.startswith(''__'')]';
 
+{ pdb 프롬프트 경계: 수집 상태를 정리하고 큐의 다음 명령을 보낸다 }
+procedure HandlePdbPrompt;
+begin
+  if not DbgActive then Exit;
+  if not PdbReady then
+  begin
+    PdbReady := True;
+    PdbStarting := False;              { 첫 줄 초기 중단 구간 종료 }
+    AddOut('pdb 준비됨. 중단점을 걸고 실행합니다.', 1);
+  end;
+  PdbAwaitingPrompt := False;
+  if PdbCollect = 2 then
+  begin
+    if not PdbVarsShown then
+    begin
+      AddOut('[변수]', 0);
+      AddOut('  (표시할 변수가 없습니다)', 1);
+    end;
+    PdbCollect := 0;
+  end
+  else if PdbCollect = 1 then
+    PdbCollect := 0;                   { 변수 명령 전송 시 2로 다시 설정됨 }
+  TrySendNextPdbCmd;
+end;
+
 procedure DrainPdbLines;
 var
   line, t: UnicodeString;
@@ -1902,27 +2053,20 @@ var
   fr: TMiFrame;
   v: TMiVar;
   isCur: Boolean;
-  i, no: Integer;
+  i, no, done: Integer;
 begin
-  while PopDebugLine(line) do
+  done := 0;
+  while (done < DBG_DRAIN_MAX) and PopDebugLine(line) do
   begin
+    Inc(done);
+    DbgLastTick := GetTickCount64;
+    DbgWatchWarned := False;
+    { 프롬프트가 응답 줄 앞에 붙어 와도 경계로 처리한다 }
+    if (Copy(line, 1, 6) = '(Pdb) ') or (line = '(Pdb)') then
+      HandlePdbPrompt;
     t := PdbStripPrompt(line);
     if t = '' then
-    begin
-      { 프롬프트 경계: where 수집이 끝나면 변수 수집으로 넘어간다 }
-      if PdbCollect = 2 then
-      begin
-        if not PdbVarsShown then
-        begin
-          AddOut('[변수]', 0);
-          AddOut('  (표시할 변수가 없습니다)', 1);
-        end;
-        PdbCollect := 0;
-      end
-      else if PdbCollect = 1 then
-        PdbCollect := 2;
       Continue;
-    end;
     { 중단점 설정/해제 응답 }
     no := PdbBreakpointNumber(t);
     if no > 0 then
@@ -2006,10 +2150,7 @@ begin
     if PdbParseStop(t, st) then
     begin
       if PdbStarting then
-      begin
-        PdbStarting := False;          { 첫 줄 초기 중단은 무시 (continue 전송함) }
-        Continue;
-      end;
+        Continue;                      { 첫 줄 초기 중단은 무시 (프롬프트에서 시작) }
       DbgStopped := True;
       AddOut('중단됨: ' + st.Func + '  ' + NameOf(st.FileName) + ':' +
         IntToStr(st.Line), 0);
@@ -2018,9 +2159,8 @@ begin
       AddOut('[호출 스택]', 0);
       PdbFrameLevel := 0;
       PdbVarsShown := False;
-      PdbCollect := 1;
-      SendDbg('where');
-      SendDbg(PDB_VARS_CMD);
+      QueuePdbCmd('where', 1);         { 프롬프트 경계마다 하나씩 전송 }
+      QueuePdbCmd(PDB_VARS_CMD, 2);
       UpdateStatus;
       Continue;
     end;
@@ -2033,6 +2173,8 @@ begin
       AddOut(t, 0);
   end;
   ScrollOutToEnd;
+  if DebugQueueCount > 0 then
+    PostMessageW(hMain, WM_DEBUG_LINES, 0, 0);
 end;
 
 procedure DrainDebugLines;
@@ -2051,6 +2193,27 @@ begin
     AddOut('디버거가 종료됐습니다 (종료 코드 ' + IntToStr(Integer(ExitCode)) + ').', 2);
     EndDebugSession('');
   end;
+end;
+
+{ 디버거 응답이 오래 없을 때 상황을 알린다. 중단 상태로 사용자 입력을
+  기다리는 경우는 정상이므로 제외하고, 실행/수집/시작 대기와 구분한다. }
+procedure DebugWatchdogTick;
+begin
+  if (not DbgActive) or DbgWatchWarned then Exit;
+  if DbgStopped and (not PdbAwaitingPrompt) and (Length(PdbCmdQueue) = 0) then
+    Exit;                              { 중단점에서 사용자 조작 대기 중 }
+  if GetTickCount64 - DbgLastTick < DBG_WATCH_MS then Exit;
+  DbgWatchWarned := True;
+  if (DbgDriver = 'pdb') and (not PdbReady) then
+    AddOut('pdb 첫 프롬프트가 10초째 오지 않습니다. Python 실행 파일 경로와 ' +
+      '대상 파일 경로를 확인하세요. Shift+F5로 중지할 수 있습니다.', 2)
+  else if PdbCollect <> 0 then
+    AddOut('pdb 호출 스택/변수 수집 응답이 10초째 오지 않습니다. ' +
+      'Shift+F5로 중지할 수 있습니다.', 2)
+  else
+    AddOut('디버거 응답이 10초째 없습니다. 대상이 오래 실행 중일 수도 있고, ' +
+      '입력을 기다리고 있을 수도 있습니다. Shift+F5로 중지할 수 있습니다.', 2);
+  ScrollOutToEnd;
 end;
 
 { ---------------------------------------------------------------- 정보 창 / DLL·OCX 도구 }
@@ -2613,6 +2776,12 @@ begin
     WM_DEBUG_DONE:
       begin
         DebugChannelDone(DWORD(WP));
+        Exit;
+      end;
+    WM_TIMER:
+      begin
+        if WP = ID_TIMER_DBG then
+          DebugWatchdogTick;
         Exit;
       end;
     WM_INITMENUPOPUP:

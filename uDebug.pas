@@ -46,6 +46,8 @@ function SendDebugLine(const Line: UnicodeString): Boolean;
 { 디버거 프로세스 강제 종료 (정상 종료는 -gdb-exit 명령 사용) }
 procedure KillDebugChannel;
 function PopDebugLine(out S: UnicodeString): Boolean;
+{ 아직 UI가 처리하지 않은 출력 줄 수 }
+function DebugQueueCount: Integer;
 
 { ---- MI 파서 (순수 함수) ---- }
 function MiQuote(const S: UnicodeString): UnicodeString;
@@ -54,7 +56,7 @@ function MiField(const Line, Key: UnicodeString): UnicodeString;
 function MiParseStopped(const Line: UnicodeString; out St: TMiStopped): Boolean;
 function MiParseVariables(const Line: UnicodeString; out Vars: TMiVars): Boolean;
 function MiParseFrames(const Line: UnicodeString; out Frames: TMiFrames): Boolean;
-{ ^done,bkpt={number="3",...} 에서 중단점 번호 추출 (없으면 0) }
+{ ^done,bkpt=(number="3",...) 에서 중단점 번호 추출 (없으면 0) }
 function MiBreakpointNumber(const Line: UnicodeString): Integer;
 { ~"..." @"..." &"..." 스트림 레코드 내용 추출. 스트림이 아니면 False }
 function MiStreamText(const Line: UnicodeString; out Kind: WideChar;
@@ -87,11 +89,41 @@ var
   GProc: THandle = 0;
   GStdin: THandle = 0;            { 디버거 stdin 쓰기 쪽 }
   GStdout: THandle = 0;           { 디버거 stdout 읽기 쪽 (스레드가 소유) }
+  GAbandon: Boolean = False;      { 강제 종료 시 큐 역압 대기를 풀어 준다 }
+
+const
+  DEBUG_QUEUE_SOFT_MAX = 5000;    { 이보다 쌓이면 읽기 스레드가 잠시 쉰다 }
 
 procedure Push(const S: UnicodeString);
+var
+  i, pending: Integer;
+  wasEmpty: Boolean;
 begin
+  { 대상이 출력을 쏟아내도 큐와 메시지 큐가 무한히 불어나 UI를 굶기지 않게
+    읽기 스레드 쪽에서 역압을 건다. 강제 종료하면 대기를 풀고 버린다. }
+  while True do
+  begin
+    EnterCriticalSection(CS);
+    pending := QCount - QHead;
+    LeaveCriticalSection(CS);
+    if (pending <= DEBUG_QUEUE_SOFT_MAX) or GAbandon then
+      Break;
+    Sleep(10);
+  end;
+  if GAbandon then Exit;
   EnterCriticalSection(CS);
   try
+    wasEmpty := QHead >= QCount;
+    { 앞쪽 빈 슬롯이 많이 쌓이면 당겨서 배열이 계속 커지지 않게 한다 }
+    if QHead >= 1024 then
+    begin
+      for i := QHead to QCount - 1 do
+        Q[i - QHead] := Q[i];
+      for i := QCount - QHead to QCount - 1 do
+        Q[i] := '';
+      QCount := QCount - QHead;
+      QHead := 0;
+    end;
     if QCount >= Length(Q) then
       SetLength(Q, Length(Q) + 256);
     Q[QCount] := S;
@@ -99,8 +131,18 @@ begin
   finally
     LeaveCriticalSection(CS);
   end;
-  if GWnd <> 0 then
+  { 줄마다 메시지를 보내면 메시지 큐가 홍수가 된다. 빈 큐에서 첫 줄이
+    들어올 때만 알리고, 상한까지 처리한 UI가 남은 줄을 다시 게시한다. }
+  if wasEmpty and (GWnd <> 0) then
     PostMessageW(GWnd, WM_DEBUG_LINES, 0, 0);
+end;
+
+function DebugQueueCount: Integer;
+begin
+  EnterCriticalSection(CS);
+  Result := QCount - QHead;
+  if Result < 0 then Result := 0;
+  LeaveCriticalSection(CS);
 end;
 
 function PopDebugLine(out S: UnicodeString): Boolean;
@@ -128,26 +170,38 @@ end;
 
 procedure FlushLines(var Acc: RawByteString; Final: Boolean);
 var
-  p: Integer;
+  i, start: Integer;
   line: RawByteString;
 begin
-  repeat
-    p := Pos(#10, Acc);
-    if p = 0 then Break;
-    line := Copy(Acc, 1, p - 1);
-    Delete(Acc, 1, p);
-    if (Length(line) > 0) and (line[Length(line)] = #13) then
-      SetLength(line, Length(line) - 1);
-    Push(BytesToWide(line));
-  until False;
+  { 줄마다 앞부분을 Delete 하면 큰 덩어리에서 제곱 시간이 된다.
+    위치를 옮겨 가며 뽑고 소비한 앞부분은 한 번만 지운다. }
+  start := 1;
+  for i := 1 to Length(Acc) do
+    if Acc[i] = #10 then
+    begin
+      line := Copy(Acc, start, i - start);
+      if (Length(line) > 0) and (line[Length(line)] = #13) then
+        SetLength(line, Length(line) - 1);
+      Push(BytesToWide(line));
+      start := i + 1;
+    end;
+  if start > 1 then
+    Delete(Acc, 1, start - 1);
   if Final and (Length(Acc) > 0) then
   begin
     Push(BytesToWide(Acc));
     Acc := '';
   end;
-  { pdb 프롬프트 '(Pdb) ' 는 개행 없이 오므로, 프롬프트로 끝나는 조각은
-    명령 경계로 보고 한 줄로 내보낸다 (gdb MI 출력에는 나타나지 않음) }
-  if (Length(Acc) >= 6) and (Copy(Acc, Length(Acc) - 5, 6) = '(Pdb) ') then
+  { pdb 프롬프트 '(Pdb) ' 는 개행 없이 오므로 명령 경계로 보고 따로 내보낸다.
+    프롬프트 뒤에 다음 출력이 붙어 한 조각으로 읽혀도 경계를 잃지 않게
+    앞부분 프롬프트만 떼어 내고 나머지는 다음 줄로 남긴다.
+    (gdb MI 출력에는 나타나지 않음) }
+  if Copy(Acc, 1, 6) = RawByteString('(Pdb) ') then
+  begin
+    Push(UnicodeString('(Pdb) '));
+    Delete(Acc, 1, 6);
+  end
+  else if (Length(Acc) >= 6) and (Copy(Acc, Length(Acc) - 5, 6) = RawByteString('(Pdb) ')) then
   begin
     Push(BytesToWide(Acc));
     Acc := '';
@@ -222,6 +276,7 @@ begin
   EnterCriticalSection(CS);
   QHead := 0;
   QCount := 0;
+  GAbandon := False;
   LeaveCriticalSection(CS);
 
   sa.nLength := SizeOf(sa);
@@ -314,6 +369,7 @@ var
   h: THandle;
 begin
   EnterCriticalSection(CS);
+  GAbandon := True;                     { 역압으로 멈춘 읽기 스레드를 풀어 준다 }
   h := GProc;
   LeaveCriticalSection(CS);
   if h <> 0 then
@@ -447,7 +503,7 @@ end;
 type
   TStrArr = array of UnicodeString;
 
-{ ListKey=[{...},{...}] 또는 ListKey=[frame={...},...] 에서 객체 문자열들을 뽑는다 }
+{ ListKey=[(...),(...)] 또는 ListKey=[frame=(...),...] 에서 객체 문자열들을 뽑는다 }
 function MiObjects(const Line, ListKey: UnicodeString): TStrArr;
 var
   p, i, depth: Integer;
