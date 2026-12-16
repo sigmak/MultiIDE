@@ -57,7 +57,7 @@ type
   TBreakpoint = record
     Path: UnicodeString;
     Line: Integer;        { 1부터 }
-    GdbNo: Integer;       { gdb 중단점 번호 (0 = 아직 삽입 안 됨, -1 = 삽입 응답 대기) }
+    BpNo: Integer;       { 디버거 중단점 번호 (0 = 아직 삽입 안 됨, -1 = 응답 대기, -2 = 삽입 실패) }
   end;
 
   TOutLine = record
@@ -96,7 +96,7 @@ var
   BuildErrs, BuildWarns: Integer;
   PendingRun: Boolean = False;
   PackMode: Boolean = False;
-  PendingDebug: Boolean = False;   { 디버그 빌드 성공 시 gdb 시작 }
+  PendingDebug: Boolean = False;   { 디버그 빌드 성공 시 디버거 시작 }
   Breakpoints: array of TBreakpoint;
   DbgActive: Boolean = False;      { gdb 세션 진행 중 }
   DbgStopped: Boolean = False;     { 대상이 중단 상태 }
@@ -105,6 +105,11 @@ var
   DbgDir: UnicodeString;
   DbgExecPath: UnicodeString;      { 현재 실행 줄 파일 (없으면 빈 문자열) }
   DbgExecLine: Integer = 0;
+  DbgDriver: UnicodeString = '';   { 'gdb' 또는 'pdb' }
+  PdbStarting: Boolean = False;    { pdb 초기 중단(첫 줄)을 무시하기 위한 표시 }
+  PdbCollect: Integer = 0;         { pdb 응답 수집 상태: 0 없음, 1 where, 2 변수 }
+  PdbVarsShown: Boolean = False;
+  PdbFrameLevel: Integer = 0;
   hMenuMain: HMENU = 0;
   PackOutPath: UnicodeString;
   BuildStartTick: QWord;
@@ -139,7 +144,7 @@ end;
 procedure DoLayout; forward;
 function OpenForm(const Path: UnicodeString): Integer; forward;
 procedure RefreshDebugMarkers; forward;
-procedure LaunchGdb(const Path: UnicodeString; ProfIdx: Integer); forward;
+procedure LaunchDebugger(const Path: UnicodeString; ProfIdx: Integer); forward;
 procedure DebugStop; forward;
 
 procedure LoadSettings;
@@ -1371,7 +1376,7 @@ begin
     if PendingDebug then
     begin
       PendingDebug := False;
-      LaunchGdb(BuildTarget, BuildProf);
+      LaunchDebugger(BuildTarget, BuildProf);
     end
     else if PendingRun then DoRun(BuildTarget, BuildProf);
   end
@@ -1389,7 +1394,7 @@ begin
 end;
 
 
-{ ---------------------------------------------------------------- 디버거 (gdb MI) }
+{ ---------------------------------------------------------------- 디버거 (gdb MI / pdb) }
 
 function NormPath(const Path: UnicodeString): UnicodeString;
 begin
@@ -1424,24 +1429,29 @@ begin
     Sci(hSci, SCI_MARKERADD, DbgExecLine - 1, MARK_EXEC);
 end;
 
-procedure SendMi(const Cmd: UnicodeString);
+procedure SendDbg(const Cmd: UnicodeString);
 begin
   if not SendDebugLine(Cmd) then
     AddOut('디버거에 명령을 보낼 수 없습니다: ' + Cmd, 3);
 end;
 
-{ 아직 gdb 에 삽입되지 않은 중단점을 모두 삽입한다 }
-procedure SyncBreakpointsToGdb;
+{ 아직 디버거에 삽입되지 않은 중단점을 모두 삽입한다 }
+procedure SyncBreakpoints;
 var
   i: Integer;
 begin
   if not DbgActive then Exit;
   for i := 0 to High(Breakpoints) do
-    if Breakpoints[i].GdbNo = 0 then
+    if Breakpoints[i].BpNo = 0 then
     begin
-      Breakpoints[i].GdbNo := -1;       { 삽입 응답 대기 }
-      SendMi('-break-insert ' + MiQuote(Breakpoints[i].Path + ':' +
-        IntToStr(Breakpoints[i].Line)));
+      Breakpoints[i].BpNo := -1;       { 삽입 응답 대기 }
+      if DbgDriver = 'pdb' then
+        { pdb는 드라이브 문자 콜론과 헷갈리지 않게 슬래시 경로로 보낸다 }
+        SendDbg('break ' + StringReplace(Breakpoints[i].Path, '\', '/',
+          [rfReplaceAll]) + ':' + IntToStr(Breakpoints[i].Line))
+      else
+        SendDbg('-break-insert ' + MiQuote(Breakpoints[i].Path + ':' +
+          IntToStr(Breakpoints[i].Line)));
     end;
 end;
 
@@ -1467,8 +1477,11 @@ begin
   idx := FindBreakpoint(path, Line1);
   if idx >= 0 then
   begin
-    if DbgActive and (Breakpoints[idx].GdbNo > 0) then
-      SendMi('-break-delete ' + IntToStr(Breakpoints[idx].GdbNo));
+    if DbgActive and DbgStopped and (Breakpoints[idx].BpNo > 0) then
+      if DbgDriver = 'pdb' then
+        SendDbg('clear ' + IntToStr(Breakpoints[idx].BpNo))
+      else
+        SendDbg('-break-delete ' + IntToStr(Breakpoints[idx].BpNo));
     for i := idx to High(Breakpoints) - 1 do
       Breakpoints[i] := Breakpoints[i + 1];
     SetLength(Breakpoints, Length(Breakpoints) - 1);
@@ -1479,10 +1492,10 @@ begin
     SetLength(Breakpoints, Length(Breakpoints) + 1);
     Breakpoints[High(Breakpoints)].Path := path;
     Breakpoints[High(Breakpoints)].Line := Line1;
-    Breakpoints[High(Breakpoints)].GdbNo := 0;
+    Breakpoints[High(Breakpoints)].BpNo := 0;
     AddOut('중단점 설정: ' + NameOf(path) + ':' + IntToStr(Line1), 1);
     if DbgActive and DbgStopped then
-      SyncBreakpointsToGdb
+      SyncBreakpoints
     else if DbgActive then
       AddOut('실행 중이라 다음 중단 시점부터 적용됩니다.', 1);
   end;
@@ -1491,10 +1504,20 @@ begin
 end;
 
 procedure ClearAllBreakpoints;
+var
+  i: Integer;
 begin
   if Length(Breakpoints) = 0 then Exit;
   if DbgActive and DbgStopped then
-    SendMi('-break-delete');            { 번호 없이 부르면 전체 삭제 }
+    if DbgDriver = 'pdb' then
+    begin
+      { pdb의 clear 단독 명령은 확인 질문을 하므로 번호별로 지운다 }
+      for i := 0 to High(Breakpoints) do
+        if Breakpoints[i].BpNo > 0 then
+          SendDbg('clear ' + IntToStr(Breakpoints[i].BpNo));
+    end
+    else
+      SendDbg('-break-delete');          { 번호 없이 부르면 전체 삭제 }
   SetLength(Breakpoints, 0);
   RefreshDebugMarkers;
   AddOut('모든 중단점을 해제했습니다.', 1);
@@ -1506,7 +1529,7 @@ var
   i: Integer;
 begin
   for i := 0 to High(Breakpoints) do
-    Breakpoints[i].GdbNo := 0;
+    Breakpoints[i].BpNo := 0;
 end;
 
 procedure EndDebugSession(const Why: UnicodeString);
@@ -1517,6 +1540,8 @@ begin
   DbgStopped := False;
   DbgExecPath := '';
   DbgExecLine := 0;
+  PdbStarting := False;
+  PdbCollect := 0;
   ResetBreakpointNumbers;
   RefreshDebugMarkers;
   UpdateStatus;
@@ -1527,9 +1552,12 @@ procedure DebugStop;
 begin
   if not DbgActive then Exit;
   if DbgStopped then
-    SendMi('-gdb-exit')
+    if DbgDriver = 'pdb' then
+      SendDbg('quit')
+    else
+      SendDbg('-gdb-exit')
   else
-    KillDebugChannel;                   { 실행 중에는 강제 종료 (대상이 남을 수 있음) }
+    KillDebugChannel;                   { 실행 중에는 강제 종료 (gdb는 대상이 남을 수 있음) }
   EndDebugSession('디버깅을 중지했습니다.');
 end;
 
@@ -1563,6 +1591,7 @@ begin
     Msg(err, MB_OK or MB_ICONWARNING);
     Exit;
   end;
+  DbgDriver := 'gdb';
   DbgActive := True;
   DbgStopped := False;
   DbgExecPath := '';
@@ -1572,13 +1601,60 @@ begin
   AddOut('대상: ' + exe, 0);
   if Length(Breakpoints) = 0 then
     AddOut('중단점이 없습니다. 여백 클릭 또는 Ctrl+B로 중단점을 걸면 그 위치에서 멈춥니다.', 2);
-  SendMi('-gdb-set confirm off');
-  SendMi('-environment-cd ' + MiQuote(DbgDir));
-  SendMi('-file-exec-and-symbols ' + MiQuote(exe));
-  SyncBreakpointsToGdb;
-  SendMi('-exec-run');
+  SendDbg('-gdb-set confirm off');
+  SendDbg('-environment-cd ' + MiQuote(DbgDir));
+  SendDbg('-file-exec-and-symbols ' + MiQuote(exe));
+  SyncBreakpoints;
+  SendDbg('-exec-run');
   UpdateStatus;
   ScrollOutToEnd;
+end;
+
+{ Python pdb 를 띄우고 중단점을 건 뒤 실행한다 (디버그 빌드 불필요) }
+procedure LaunchPdb(const Path: UnicodeString; ProfIdx: Integer);
+var
+  err: UnicodeString;
+begin
+  if (ProfIdx < 0) or (ProfIdx > High(Profiles)) then Exit;
+  if Profiles[ProfIdx].ExePath = '' then
+  begin
+    Msg('Python 실행 파일을 찾지 못했습니다.', MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  DbgProf := ProfIdx;
+  DbgTarget := Path;
+  DbgDir := DirOf(Path);
+  if not StartDebugChannel(hMain,
+    '"' + Profiles[ProfIdx].ExePath + '" -u -m pdb "' + Path + '"', DbgDir, err) then
+  begin
+    Msg(err, MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  DbgDriver := 'pdb';
+  DbgActive := True;
+  DbgStopped := False;
+  DbgExecPath := '';
+  DbgExecLine := 0;
+  PdbStarting := True;                 { pdb가 첫 줄에서 멈추는 초기 중단은 무시 }
+  PdbCollect := 0;
+  ResetBreakpointNumbers;
+  AddOut('디버거 시작: ' + Profiles[ProfIdx].ExePath + ' -m pdb', 0);
+  AddOut('대상: ' + Path, 0);
+  if Length(Breakpoints) = 0 then
+    AddOut('중단점이 없습니다. 여백 클릭 또는 Ctrl+B로 중단점을 걸면 그 위치에서 멈춥니다.', 2);
+  SyncBreakpoints;
+  SendDbg('continue');
+  UpdateStatus;
+  ScrollOutToEnd;
+end;
+
+procedure LaunchDebugger(const Path: UnicodeString; ProfIdx: Integer);
+begin
+  if (ProfIdx < 0) or (ProfIdx > High(Profiles)) then Exit;
+  if Profiles[ProfIdx].Debugger = 'pdb' then
+    LaunchPdb(Path, ProfIdx)
+  else
+    LaunchGdb(Path, ProfIdx);
 end;
 
 procedure DebugStartOrContinue;
@@ -1593,8 +1669,12 @@ begin
       DbgStopped := False;
       DbgExecPath := '';
       DbgExecLine := 0;
+      PdbCollect := 0;
       RefreshDebugMarkers;
-      SendMi('-exec-continue');
+      if DbgDriver = 'pdb' then
+        SendDbg('continue')
+      else
+        SendDbg('-exec-continue');
       UpdateStatus;
     end
     else
@@ -1609,13 +1689,21 @@ begin
   end;
   if not ResolveTarget(path, p) then Exit;
   if (p < 0) or (p > High(Profiles)) then Exit;
-  if Profiles[p].Debugger <> 'gdb' then
+  if (Profiles[p].Debugger <> 'gdb') and (Profiles[p].Debugger <> 'pdb') then
   begin
     Msg(Profiles[p].Name + ' 프로필은 아직 디버거를 지원하지 않습니다.' + #13#10 +
-      '현재 gdb 디버깅 지원: FPC, gfortran, FreeBASIC', MB_OK or MB_ICONINFORMATION);
+      '현재 디버깅 지원: FPC, gfortran, FreeBASIC (gdb), Python (pdb)',
+      MB_OK or MB_ICONINFORMATION);
     Exit;
   end;
   if not EnsureExe(p) then Exit;
+  if Profiles[p].Debugger = 'pdb' then
+  begin
+    { pdb는 디버그 빌드가 필요 없으므로 저장 후 바로 시작한다 }
+    if not SaveAllModified then Exit;
+    LaunchPdb(path, p);
+    Exit;
+  end;
   if not ResolveDebugExe(Profiles[p]) then
   begin
     Msg('gdb를 찾지 못했습니다.' + #13#10 +
@@ -1624,10 +1712,14 @@ begin
       MB_OK or MB_ICONWARNING);
     Exit;
   end;
-  DoBuild(False, True);                 { 디버그 빌드 후 BuildDone 에서 LaunchGdb }
+  DoBuild(False, True);                 { 디버그 빌드 후 BuildDone 에서 LaunchDebugger }
 end;
 
-procedure DebugStep(const MiCmd, LabelText: UnicodeString);
+procedure DebugStep(Action: Integer);
+const
+  GdbCmds: array[0..2] of UnicodeString = ('-exec-next', '-exec-step', '-exec-finish');
+  PdbCmds: array[0..2] of UnicodeString = ('next', 'step', 'return');
+  Labels: array[0..2] of UnicodeString = ('스텝 오버', '스텝 인', '스텝 아웃');
 begin
   if not DbgActive then
   begin
@@ -1643,9 +1735,13 @@ begin
   DbgStopped := False;
   DbgExecPath := '';
   DbgExecLine := 0;
+  PdbCollect := 0;
   RefreshDebugMarkers;
-  AddOut(LabelText, 1);
-  SendMi(MiCmd);
+  AddOut(Labels[Action], 1);
+  if DbgDriver = 'pdb' then
+    SendDbg(PdbCmds[Action])
+  else
+    SendDbg(GdbCmds[Action]);
   UpdateStatus;
   ScrollOutToEnd;
 end;
@@ -1674,7 +1770,7 @@ begin
   RefreshDebugMarkers;
 end;
 
-procedure DrainDebugLines;
+procedure DrainGdbLines;
 var
   line, txt, seg: UnicodeString;
   kind: WideChar;
@@ -1695,7 +1791,7 @@ begin
           AddOut('대상 종료 (종료 코드 ' + st.ExitCode + ')', 0)
         else
           AddOut('대상 종료 (' + st.Reason + ')', 0);
-        SendMi('-gdb-exit');
+        SendDbg('-gdb-exit');
         EndDebugSession('');
       end
       else
@@ -1704,9 +1800,9 @@ begin
         AddOut('중단됨: ' + st.Reason + '  ' + st.Func + '  ' +
           NameOf(st.FileName) + ':' + IntToStr(st.Line), 0);
         ShowStoppedLocation(st);
-        SyncBreakpointsToGdb;
-        SendMi('-stack-list-frames');
-        SendMi('-stack-list-variables --simple-values');
+        SyncBreakpoints;
+        SendDbg('-stack-list-frames');
+        SendDbg('-stack-list-variables --simple-values');
         UpdateStatus;
       end;
     end
@@ -1721,9 +1817,9 @@ begin
       if no > 0 then
       begin
         for i := 0 to High(Breakpoints) do
-          if Breakpoints[i].GdbNo = -1 then
+          if Breakpoints[i].BpNo = -1 then
           begin
-            Breakpoints[i].GdbNo := no;
+            Breakpoints[i].BpNo := no;
             Break;
           end;
       end
@@ -1758,9 +1854,9 @@ begin
     begin
       AddOut('gdb 오류: ' + MiField(line, 'msg'), 3);
       for i := 0 to High(Breakpoints) do
-        if Breakpoints[i].GdbNo = -1 then
+        if Breakpoints[i].BpNo = -1 then
         begin
-          Breakpoints[i].GdbNo := 0;    { 삽입 실패한 중단점은 다음 기회에 재시도 }
+          Breakpoints[i].BpNo := 0;    { 삽입 실패한 중단점은 다음 기회에 재시도 }
           Break;
         end;
     end
@@ -1789,6 +1885,162 @@ begin
     { 그 외 비동기 통지(=thread-group-added 등)는 무시 }
   end;
   ScrollOutToEnd;
+end;
+
+{ pdb 중단 시 지역 변수를 한 줄씩 찍게 하는 수집 명령.
+  dunder 이름은 제외하고 값은 200자까지만 표시한다 }
+const
+  PDB_VARS_CMD =
+    '[print(''MIDE_VAR\t'' + k + ''\t'' + type(v).__name__ + ''\t'' + ' +
+    'repr(v)[:200].replace(chr(10), '' '')) ' +
+    'for k, v in sorted(locals().items()) if not k.startswith(''__'')]';
+
+procedure DrainPdbLines;
+var
+  line, t: UnicodeString;
+  st: TMiStopped;
+  fr: TMiFrame;
+  v: TMiVar;
+  isCur: Boolean;
+  i, no: Integer;
+begin
+  while PopDebugLine(line) do
+  begin
+    t := PdbStripPrompt(line);
+    if t = '' then
+    begin
+      { 프롬프트 경계: where 수집이 끝나면 변수 수집으로 넘어간다 }
+      if PdbCollect = 2 then
+      begin
+        if not PdbVarsShown then
+        begin
+          AddOut('[변수]', 0);
+          AddOut('  (표시할 변수가 없습니다)', 1);
+        end;
+        PdbCollect := 0;
+      end
+      else if PdbCollect = 1 then
+        PdbCollect := 2;
+      Continue;
+    end;
+    { 중단점 설정/해제 응답 }
+    no := PdbBreakpointNumber(t);
+    if no > 0 then
+    begin
+      if Copy(t, 1, 11) = 'Breakpoint ' then
+        for i := 0 to High(Breakpoints) do
+          if Breakpoints[i].BpNo = -1 then
+          begin
+            Breakpoints[i].BpNo := no;
+            Break;
+          end;
+      AddOut(t, 1);
+      Continue;
+    end;
+    if Copy(t, 1, 4) = '*** ' then
+    begin
+      AddOut('pdb 오류: ' + Copy(t, 5, MaxInt), 3);
+      for i := 0 to High(Breakpoints) do
+        if Breakpoints[i].BpNo = -1 then
+        begin
+          Breakpoints[i].BpNo := -2;   { 삽입 실패한 중단점은 이번 세션에서 재시도 안 함 }
+          Break;
+        end;
+      Continue;
+    end;
+    if t = 'The program finished and will be restarted' then
+    begin
+      AddOut('대상 종료', 0);
+      SendDbg('quit');                 { pdb가 재시작하려 하므로 종료시킨다 }
+      EndDebugSession('');
+      Continue;
+    end;
+    if Pos('Post mortem debugger finished', t) = 1 then
+    begin
+      SendDbg('quit');
+      EndDebugSession('대상 종료 (예외)');
+      Continue;
+    end;
+    if Pos('Uncaught exception', t) = 1 then
+    begin
+      AddOut(t, 3);
+      AddOut('예외로 중단됐습니다. F5(계속)를 누르면 프로그램이 재시작됩니다.', 2);
+      Continue;
+    end;
+    { where 수집 중: 프레임 줄 파싱 (pdb 내부 프레임은 제외) }
+    if PdbCollect = 1 then
+    begin
+      if PdbParseFrame(t, fr, isCur) then
+      begin
+        if (Pos('bdb.py', fr.FileName) = 0) and (Pos('pdb.py', fr.FileName) = 0) and
+          (fr.FileName <> '<string>') then
+        begin
+          AddOut('  #' + IntToStr(PdbFrameLevel) + ' ' + fr.Func + '  (' +
+            NameOf(fr.FileName) + ':' + IntToStr(fr.Line) + ')',
+            0, NormPath(fr.FileName), fr.Line, 0);
+          Inc(PdbFrameLevel);
+        end;
+        Continue;
+      end;
+      if Copy(t, 1, 3) = '-> ' then
+        Continue;
+    end;
+    { 변수 수집 줄 }
+    if PdbParseVar(t, v) then
+    begin
+      if PdbCollect <> 2 then
+        PdbCollect := 2;
+      if not PdbVarsShown then
+      begin
+        AddOut('[변수]', 0);
+        PdbVarsShown := True;
+      end;
+      AddOut('  ' + v.Name + ' = ' + v.Value + '  (' + v.TypeName + ')', 0);
+      Continue;
+    end;
+    { 변수 수집 명령(list comp)의 결과 줄 [None, ...] 은 숨긴다 }
+    if (PdbCollect = 2) and ((t = '[]') or (Copy(t, 1, 6) = '[None')) then
+      Continue;
+    if t = '--Return--' then
+      Continue;                        { 바로 뒤 중단 헤더에서 처리 }
+    if PdbParseStop(t, st) then
+    begin
+      if PdbStarting then
+      begin
+        PdbStarting := False;          { 첫 줄 초기 중단은 무시 (continue 전송함) }
+        Continue;
+      end;
+      DbgStopped := True;
+      AddOut('중단됨: ' + st.Func + '  ' + NameOf(st.FileName) + ':' +
+        IntToStr(st.Line), 0);
+      ShowStoppedLocation(st);
+      SyncBreakpoints;
+      AddOut('[호출 스택]', 0);
+      PdbFrameLevel := 0;
+      PdbVarsShown := False;
+      PdbCollect := 1;
+      SendDbg('where');
+      SendDbg(PDB_VARS_CMD);
+      UpdateStatus;
+      Continue;
+    end;
+    if Copy(t, 1, 3) = '-> ' then
+      Continue;                        { 중단 위치 소스 표시 줄 }
+    { 그 외: 대상 프로그램 출력(수집 중이면 pdb 안내로 간주) }
+    if PdbCollect <> 0 then
+      AddOut(t, 1)
+    else
+      AddOut(t, 0);
+  end;
+  ScrollOutToEnd;
+end;
+
+procedure DrainDebugLines;
+begin
+  if DbgDriver = 'pdb' then
+    DrainPdbLines
+  else
+    DrainGdbLines;
 end;
 
 procedure DebugChannelDone(ExitCode: DWORD);
@@ -2202,9 +2454,9 @@ begin
     IDM_STOP, ID_BTN_STOP:
       if DbgActive then DebugStop else StopCapture;
     IDM_DBG_START: DebugStartOrContinue;
-    IDM_DBG_OVER: DebugStep('-exec-next', '스텝 오버');
-    IDM_DBG_IN: DebugStep('-exec-step', '스텝 인');
-    IDM_DBG_OUT: DebugStep('-exec-finish', '스텝 아웃');
+    IDM_DBG_OVER: DebugStep(0);
+    IDM_DBG_IN: DebugStep(1);
+    IDM_DBG_OUT: DebugStep(2);
     IDM_DBG_STOP: DebugStop;
     IDM_DBG_BP: ToggleBreakpoint(0);
     IDM_DBG_CLEARBP: ClearAllBreakpoints;

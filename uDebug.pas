@@ -1,5 +1,5 @@
 unit uDebug;
-{ 디버거(gdb MI) 양방향 프로세스 채널과 MI 응답 파서.
+{ 디버거(gdb MI / Python pdb) 양방향 프로세스 채널과 응답 파서.
   stdin 파이프로 명령을 보내고 stdout 을 별도 스레드에서 줄 단위로 큐에 쌓는다.
   파서는 순수 함수로 분리해 샘플 문자열로 점검할 수 있게 했다. }
 {$mode objfpc}{$H+}{$modeswitch unicodestrings}{$codepage utf8}
@@ -59,6 +59,19 @@ function MiBreakpointNumber(const Line: UnicodeString): Integer;
 { ~"..." @"..." &"..." 스트림 레코드 내용 추출. 스트림이 아니면 False }
 function MiStreamText(const Line: UnicodeString; out Kind: WideChar;
   out Text: UnicodeString): Boolean;
+
+{ ---- pdb 파서 (순수 함수) ---- }
+{ 줄 앞의 (Pdb) 프롬프트를 반복 제거한다 }
+function PdbStripPrompt(const Line: UnicodeString): UnicodeString;
+{ 중단 헤더 '> 파일(줄)함수()' / '> 파일(줄)함수()->반환값' 파싱 }
+function PdbParseStop(const Line: UnicodeString; out St: TMiStopped): Boolean;
+{ where 출력의 프레임 줄 '  파일(줄)함수()' 또는 '> 파일(줄)함수()' 파싱 }
+function PdbParseFrame(const Line: UnicodeString; out Fr: TMiFrame;
+  out IsCurrent: Boolean): Boolean;
+{ 'Breakpoint 3 at ...' / 'Deleted breakpoint 3 at ...' 에서 번호 추출 (없으면 0) }
+function PdbBreakpointNumber(const Line: UnicodeString): Integer;
+{ 변수 수집 명령이 찍는 'MIDE_VAR<TAB>이름<TAB>타입<TAB>값' 파싱 }
+function PdbParseVar(const Line: UnicodeString; out V: TMiVar): Boolean;
 
 implementation
 
@@ -128,6 +141,13 @@ begin
     Push(BytesToWide(line));
   until False;
   if Final and (Length(Acc) > 0) then
+  begin
+    Push(BytesToWide(Acc));
+    Acc := '';
+  end;
+  { pdb 프롬프트 '(Pdb) ' 는 개행 없이 오므로, 프롬프트로 끝나는 조각은
+    명령 경계로 보고 한 줄로 내보낸다 (gdb MI 출력에는 나타나지 않음) }
+  if (Length(Acc) >= 6) and (Copy(Acc, Length(Acc) - 5, 6) = '(Pdb) ') then
   begin
     Push(BytesToWide(Acc));
     Acc := '';
@@ -558,6 +578,139 @@ begin
   end;
   Text := MiUnescape(raw);
   Result := True;
+end;
+
+{ ---------------------------------------------------------------- pdb 파서 }
+
+function PdbStripPrompt(const Line: UnicodeString): UnicodeString;
+begin
+  Result := Line;
+  while Copy(Result, 1, 6) = '(Pdb) ' do
+    Delete(Result, 1, 6);
+  if Result = '(Pdb)' then
+    Result := '';
+end;
+
+{ '파일(줄)함수()' 부분 파싱. 파일 경로에 괄호가 있어도 숫자 괄호를 찾는다 }
+function PdbParseLoc(const S: UnicodeString; out FileName, Func: UnicodeString;
+  out LineNo: Integer): Boolean;
+var
+  i, j, n: Integer;
+  num: UnicodeString;
+begin
+  Result := False;
+  FileName := '';
+  Func := '';
+  LineNo := 0;
+  for i := 1 to Length(S) do
+    if S[i] = '(' then
+    begin
+      j := i + 1;
+      num := '';
+      while (j <= Length(S)) and (S[j] >= '0') and (S[j] <= '9') do
+      begin
+        num := num + S[j];
+        Inc(j);
+      end;
+      if (num <> '') and (j <= Length(S)) and (S[j] = ')') then
+      begin
+        FileName := Trim(Copy(S, 1, i - 1));
+        LineNo := StrToIntDef(num, 0);
+        Func := Copy(S, j + 1, MaxInt);
+        { '함수()->반환값' 에서 반환값 부분 제거 }
+        n := Pos('()', Func);
+        if n > 0 then
+          Func := Copy(Func, 1, n - 1);
+        Result := (FileName <> '') and (LineNo > 0);
+        Exit;
+      end;
+    end;
+end;
+
+function PdbParseStop(const Line: UnicodeString; out St: TMiStopped): Boolean;
+var
+  t: UnicodeString;
+begin
+  St.Reason := '';
+  St.Func := '';
+  St.FileName := '';
+  St.Line := 0;
+  St.ExitCode := '';
+  t := PdbStripPrompt(Line);
+  Result := (Copy(t, 1, 2) = '> ') and
+    PdbParseLoc(Copy(t, 3, MaxInt), St.FileName, St.Func, St.Line);
+end;
+
+function PdbParseFrame(const Line: UnicodeString; out Fr: TMiFrame;
+  out IsCurrent: Boolean): Boolean;
+var
+  t: UnicodeString;
+begin
+  Fr.Level := 0;
+  Fr.Func := '';
+  Fr.FileName := '';
+  Fr.Line := 0;
+  IsCurrent := False;
+  t := PdbStripPrompt(Line);
+  if Copy(t, 1, 2) = '> ' then
+  begin
+    IsCurrent := True;
+    t := Copy(t, 3, MaxInt);
+  end
+  else
+    t := TrimLeft(t);
+  { 소스 표시 줄('-> ...')은 프레임이 아니다 }
+  if Copy(t, 1, 3) = '-> ' then
+    Exit(False);
+  Result := PdbParseLoc(t, Fr.FileName, Fr.Func, Fr.Line);
+end;
+
+function PdbBreakpointNumber(const Line: UnicodeString): Integer;
+var
+  t, num: UnicodeString;
+  i: Integer;
+begin
+  Result := 0;
+  t := PdbStripPrompt(Line);
+  if Copy(t, 1, 11) = 'Breakpoint ' then
+    i := 12
+  else if Copy(t, 1, 19) = 'Deleted breakpoint ' then
+    i := 20
+  else
+    Exit;
+  num := '';
+  while (i <= Length(t)) and (t[i] >= '0') and (t[i] <= '9') do
+  begin
+    num := num + t[i];
+    Inc(i);
+  end;
+  Result := StrToIntDef(num, 0);
+end;
+
+function PdbParseVar(const Line: UnicodeString; out V: TMiVar): Boolean;
+var
+  t, rest: UnicodeString;
+  p: Integer;
+begin
+  V.Name := '';
+  V.Value := '';
+  V.TypeName := '';
+  t := PdbStripPrompt(Line);
+  Result := Copy(t, 1, 9) = 'MIDE_VAR' + #9;
+  if not Result then Exit;
+  rest := Copy(t, 10, MaxInt);
+  p := Pos(#9, rest);
+  if p = 0 then Exit(False);
+  V.Name := Copy(rest, 1, p - 1);
+  rest := Copy(rest, p + 1, MaxInt);
+  p := Pos(#9, rest);
+  if p = 0 then
+  begin
+    V.TypeName := rest;
+    Exit;
+  end;
+  V.TypeName := Copy(rest, 1, p - 1);
+  V.Value := Copy(rest, p + 1, MaxInt);
 end;
 
 initialization
