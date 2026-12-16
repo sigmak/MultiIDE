@@ -61,7 +61,8 @@ type
   TBreakpoint = record
     Path: UnicodeString;
     Line: Integer;        { 1부터 }
-    BpNo: Integer;       { 디버거 중단점 번호 (0 = 아직 삽입 안 됨, -1 = 응답 대기, -2 = 삽입 실패) }
+    BpNo: Integer;       { 디버거 중단점 번호 (0 = 아직 삽입 안 됨, -1 = 응답 대기, -2 = 삽입 실패, jdb는 1 = 설정됨) }
+    Spec: UnicodeString;  { jdb 중단점 지정 (클래스:줄, 응답 대조용) }
   end;
 
   TOutLine = record
@@ -70,7 +71,7 @@ type
     Line, Col: Integer;
   end;
 
-  TPdbCmd = record
+  TDbgCmd = record
     Cmd: UnicodeString;
     Kind: Integer;             { 0 일반, 1 where 수집, 2 변수 수집 }
   end;
@@ -114,14 +115,21 @@ var
   DbgDir: UnicodeString;
   DbgExecPath: UnicodeString;      { 현재 실행 줄 파일 (없으면 빈 문자열) }
   DbgExecLine: Integer = 0;
-  DbgDriver: UnicodeString = '';   { 'gdb' 또는 'pdb' }
+  DbgDriver: UnicodeString = '';   { 'gdb', 'pdb' 또는 'jdb' }
   PdbStarting: Boolean = False;    { pdb 초기 중단(첫 줄)을 무시하기 위한 표시 }
   PdbReady: Boolean = False;       { pdb 첫 프롬프트를 받았음 (그 전에는 명령 전송 금지) }
   PdbAwaitingPrompt: Boolean = False; { 명령을 보내고 프롬프트 경계를 기다리는 중 }
   PdbCollect: Integer = 0;         { pdb 응답 수집 상태: 0 없음, 1 where, 2 변수 }
   PdbVarsShown: Boolean = False;
   PdbFrameLevel: Integer = 0;
-  PdbCmdQueue: array of TPdbCmd;
+  PdbCmdQueue: array of TDbgCmd;
+  JdbReady: Boolean = False;       { jdb 첫 프롬프트를 받았음 (그 전에는 명령 전송 금지) }
+  JdbAwaitingPrompt: Boolean = False; { 명령을 보내고 프롬프트 경계를 기다리는 중 }
+  JdbCollect: Integer = 0;         { jdb 응답 수집 상태: 0 없음, 1 where, 2 locals }
+  JdbVarsShown: Boolean = False;
+  JdbCmdQueue: array of TDbgCmd;
+  JdbMainClass: UnicodeString;     { 실행 중인 메인 클래스 (패키지 포함) }
+  JdbExpectSourceLine: Integer = 0; { 중단 직후 소스 표시 줄 번호 (숨김용, 0 = 없음) }
   DbgLastTick: QWord = 0;          { 마지막 디버거 출력/명령 시각 }
   DbgWatchWarned: Boolean = False;
   hMenuMain: HMENU = 0;
@@ -1416,7 +1424,7 @@ begin
 end;
 
 
-{ ---------------------------------------------------------------- 디버거 (gdb MI / pdb) }
+{ ---------------------------------------------------------------- 디버거 (gdb MI / pdb / jdb) }
 
 function NormPath(const Path: UnicodeString): UnicodeString;
 begin
@@ -1465,7 +1473,7 @@ end;
 procedure TrySendNextPdbCmd;
 var
   i: Integer;
-  item: TPdbCmd;
+  item: TDbgCmd;
 begin
   if (not DbgActive) or (DbgDriver <> 'pdb') or (not PdbReady) or
     PdbAwaitingPrompt or (Length(PdbCmdQueue) = 0) then
@@ -1523,6 +1531,109 @@ begin
   end;
 end;
 
+{ jdb 명령도 pdb와 같은 이유로 프롬프트 경계마다 하나씩만 보낸다.
+  jdb는 실행 중에도 '> ' 프롬프트를 먼저 찍고 중단 이벤트를 뒤에 보내므로,
+  큐가 비어 있을 때 온 프롬프트는 경계로만 처리하고 넘어간다. }
+procedure TrySendNextJdbCmd;
+var
+  i: Integer;
+  item: TDbgCmd;
+begin
+  if (not DbgActive) or (DbgDriver <> 'jdb') or (not JdbReady) or
+    JdbAwaitingPrompt or (Length(JdbCmdQueue) = 0) then
+    Exit;
+  item := JdbCmdQueue[0];
+  for i := 0 to High(JdbCmdQueue) - 1 do
+    JdbCmdQueue[i] := JdbCmdQueue[i + 1];
+  SetLength(JdbCmdQueue, Length(JdbCmdQueue) - 1);
+  if item.Kind = 1 then
+    JdbCollect := 1
+  else if item.Kind = 2 then
+    JdbCollect := 2;
+  JdbAwaitingPrompt := True;
+  SendDbg(item.Cmd);
+end;
+
+procedure QueueJdbCmd(const Cmd: UnicodeString; Kind: Integer = 0);
+begin
+  SetLength(JdbCmdQueue, Length(JdbCmdQueue) + 1);
+  JdbCmdQueue[High(JdbCmdQueue)].Cmd := Cmd;
+  JdbCmdQueue[High(JdbCmdQueue)].Kind := Kind;
+  TrySendNextJdbCmd;
+end;
+
+{ 아직 보내지 않은 jdb 큐 명령 중 접두사가 맞는 것을 제거한다 }
+procedure RemoveQueuedJdbCmds(const Prefix: UnicodeString);
+var
+  i, j: Integer;
+begin
+  i := 0;
+  while i <= High(JdbCmdQueue) do
+    if Copy(JdbCmdQueue[i].Cmd, 1, Length(Prefix)) = Prefix then
+    begin
+      for j := i to High(JdbCmdQueue) - 1 do
+        JdbCmdQueue[j] := JdbCmdQueue[j + 1];
+      SetLength(JdbCmdQueue, Length(JdbCmdQueue) - 1);
+    end
+    else
+      Inc(i);
+end;
+
+{ Java 소스의 패키지 선언을 읽는다 (없으면 빈 문자열).
+  앞부분의 빈 줄/주석 줄은 건너뛰고 처음 만나는 코드 줄만 본다. }
+function JavaPackageOf(const Path: UnicodeString): UnicodeString;
+var
+  raw: RawByteString;
+  text, line: UnicodeString;
+  i, st: Integer;
+begin
+  Result := '';
+  if not ReadFileBytes(Path, raw, 8192) then Exit;
+  text := BytesToWide(raw);
+  if (text <> '') and (text[1] = #$FEFF) then
+    Delete(text, 1, 1);                 { UTF-8 BOM }
+  st := 1;
+  for i := 1 to Length(text) + 1 do
+    if (i > Length(text)) or (text[i] = #10) then
+    begin
+      line := Trim(Copy(text, st, i - st));
+      st := i + 1;
+      if (line = '') or (Copy(line, 1, 2) = '//') or
+        (Copy(line, 1, 2) = '/*') or (Copy(line, 1, 1) = '*') then
+        Continue;
+      if (Copy(line, 1, 7) = 'package') and (Length(line) > 8) and
+        ((line[8] = ' ') or (line[8] = #9)) then
+      begin
+        line := Trim(Copy(line, 9, MaxInt));
+        { ';' 뒤에 주석이 붙어 있어도 패키지명만 뽑는다 }
+        if Pos(';', line) > 0 then
+          line := Trim(Copy(line, 1, Pos(';', line) - 1));
+        { 패키지명으로 쓸 수 있는 문자만 있는지 확인 }
+        for st := 1 to Length(line) do
+          if not (((line[st] >= 'a') and (line[st] <= 'z')) or
+            ((line[st] >= 'A') and (line[st] <= 'Z')) or
+            ((line[st] >= '0') and (line[st] <= '9')) or
+            (line[st] = '_') or (line[st] = '.') or (line[st] = '$')) then
+            Exit('');
+        Result := line;
+      end;
+      Exit;                             { 첫 코드 줄에서 판단 끝 }
+    end;
+end;
+
+{ jdb는 파일 경로가 아니라 클래스명으로 중단점을 건다.
+  클래스명은 파일명(확장자 제외) + 패키지 선언으로 유도한다.
+  파일명과 다른 이름의 비공개 클래스 안 중단점은 걸리지 않는다. }
+function JavaClassNameOf(const Path: UnicodeString): UnicodeString;
+var
+  pkg: UnicodeString;
+begin
+  Result := BaseOf(Path);
+  pkg := JavaPackageOf(Path);
+  if pkg <> '' then
+    Result := pkg + '.' + Result;
+end;
+
 procedure StartDebugWatchdog;
 begin
   DbgLastTick := GetTickCount64;
@@ -1539,14 +1650,33 @@ begin
   for i := 0 to High(Breakpoints) do
     if Breakpoints[i].BpNo = 0 then
     begin
-      Breakpoints[i].BpNo := -1;       { 삽입 응답 대기 }
-      if DbgDriver = 'pdb' then
+      if DbgDriver = 'jdb' then
+      begin
+        if ExtOf(Breakpoints[i].Path) <> 'java' then
+        begin
+          Breakpoints[i].BpNo := -2;
+          AddOut('jdb 중단점은 Java 파일에만 걸 수 있습니다: ' +
+            NameOf(Breakpoints[i].Path) + ':' + IntToStr(Breakpoints[i].Line), 2);
+          Continue;
+        end;
+        Breakpoints[i].BpNo := -1;     { 삽입 응답 대기 }
+        Breakpoints[i].Spec := JavaClassNameOf(Breakpoints[i].Path) + ':' +
+          IntToStr(Breakpoints[i].Line);
+        QueueJdbCmd('stop at ' + Breakpoints[i].Spec);
+      end
+      else if DbgDriver = 'pdb' then
+      begin
+        Breakpoints[i].BpNo := -1;     { 삽입 응답 대기 }
         { 상대 경로 우선, 슬래시 구분자 (드라이브 콜론/공백/한글 영향 축소) }
         QueuePdbCmd('break ' + PdbBreakPath(Breakpoints[i].Path) + ':' +
-          IntToStr(Breakpoints[i].Line))
+          IntToStr(Breakpoints[i].Line));
+      end
       else
+      begin
+        Breakpoints[i].BpNo := -1;     { 삽입 응답 대기 }
         SendDbg('-break-insert ' + MiQuote(Breakpoints[i].Path + ':' +
           IntToStr(Breakpoints[i].Line)));
+      end;
     end;
 end;
 
@@ -1574,11 +1704,19 @@ begin
   begin
     if DbgActive and (DbgDriver = 'pdb') then
       RemoveQueuedPdbCmds('break ' + PdbBreakPath(path) + ':' + IntToStr(Line1));
+    if DbgActive and (DbgDriver = 'jdb') and (Breakpoints[idx].Spec <> '') then
+      RemoveQueuedJdbCmds('stop at ' + Breakpoints[idx].Spec);
     if DbgActive and DbgStopped and (Breakpoints[idx].BpNo > 0) then
       if DbgDriver = 'pdb' then
         QueuePdbCmd('clear ' + IntToStr(Breakpoints[idx].BpNo))
+      else if DbgDriver = 'jdb' then
+        QueueJdbCmd('clear ' + Breakpoints[idx].Spec)
       else
-        SendDbg('-break-delete ' + IntToStr(Breakpoints[idx].BpNo));
+        SendDbg('-break-delete ' + IntToStr(Breakpoints[idx].BpNo))
+    else if DbgActive and DbgStopped and (DbgDriver = 'jdb') and
+      (Breakpoints[idx].BpNo = -1) and (Breakpoints[idx].Spec <> '') then
+      { 응답을 아직 못 받았어도 이미 보낸 중단점은 지워 둔다 }
+      QueueJdbCmd('clear ' + Breakpoints[idx].Spec);
     for i := idx to High(Breakpoints) - 1 do
       Breakpoints[i] := Breakpoints[i + 1];
     SetLength(Breakpoints, Length(Breakpoints) - 1);
@@ -1590,6 +1728,7 @@ begin
     Breakpoints[High(Breakpoints)].Path := path;
     Breakpoints[High(Breakpoints)].Line := Line1;
     Breakpoints[High(Breakpoints)].BpNo := 0;
+    Breakpoints[High(Breakpoints)].Spec := '';
     AddOut('중단점 설정: ' + NameOf(path) + ':' + IntToStr(Line1), 1);
     if DbgActive and DbgStopped then
       SyncBreakpoints
@@ -1607,6 +1746,8 @@ begin
   if Length(Breakpoints) = 0 then Exit;
   if DbgActive and (DbgDriver = 'pdb') then
     RemoveQueuedPdbCmds('break ');
+  if DbgActive and (DbgDriver = 'jdb') then
+    RemoveQueuedJdbCmds('stop at ');
   if DbgActive and DbgStopped then
     if DbgDriver = 'pdb' then
     begin
@@ -1614,6 +1755,13 @@ begin
       for i := 0 to High(Breakpoints) do
         if Breakpoints[i].BpNo > 0 then
           QueuePdbCmd('clear ' + IntToStr(Breakpoints[i].BpNo));
+    end
+    else if DbgDriver = 'jdb' then
+    begin
+      { jdb의 clear 단독 명령은 목록 표시라 클래스:줄별로 지운다 }
+      for i := 0 to High(Breakpoints) do
+        if (Breakpoints[i].BpNo <> 0) and (Breakpoints[i].Spec <> '') then
+          QueueJdbCmd('clear ' + Breakpoints[i].Spec);
     end
     else
       SendDbg('-break-delete');          { 번호 없이 부르면 전체 삭제 }
@@ -1628,7 +1776,10 @@ var
   i: Integer;
 begin
   for i := 0 to High(Breakpoints) do
+  begin
     Breakpoints[i].BpNo := 0;
+    Breakpoints[i].Spec := '';
+  end;
 end;
 
 procedure EndDebugSession(const Why: UnicodeString);
@@ -1644,6 +1795,13 @@ begin
   PdbAwaitingPrompt := False;
   PdbCollect := 0;
   SetLength(PdbCmdQueue, 0);
+  JdbReady := False;
+  JdbAwaitingPrompt := False;
+  JdbCollect := 0;
+  JdbVarsShown := False;
+  SetLength(JdbCmdQueue, 0);
+  JdbMainClass := '';
+  JdbExpectSourceLine := 0;
   KillTimer(hMain, ID_TIMER_DBG);
   ResetBreakpointNumbers;
   RefreshDebugMarkers;
@@ -1658,6 +1816,11 @@ begin
     if DbgDriver = 'pdb' then
     begin
       SetLength(PdbCmdQueue, 0);       { 대기 중인 수집 명령은 버리고 바로 종료 }
+      SendDbg('quit');
+    end
+    else if DbgDriver = 'jdb' then
+    begin
+      SetLength(JdbCmdQueue, 0);       { 대기 중인 수집 명령은 버리고 바로 종료 }
       SendDbg('quit');
     end
     else
@@ -1695,7 +1858,8 @@ begin
   AddOut('대상: ' + exe, 0);
   FlushOut;
   if not StartDebugChannel(hMain,
-    '"' + Profiles[ProfIdx].DebugExePath + '" --interpreter=mi2 --quiet', DbgDir, err) then
+    '"' + Profiles[ProfIdx].DebugExePath + '" --interpreter=mi2 --quiet', DbgDir, err,
+    DBG_PROMPT_NONE) then
   begin
     Msg(err, MB_OK or MB_ICONWARNING);
     Exit;
@@ -1743,7 +1907,7 @@ begin
   { -X utf8: 한국어 Windows의 cp949 기본 인코딩과 채널의 UTF-8 송수신을 맞춘다 }
   if not StartDebugChannel(hMain,
     '"' + Profiles[ProfIdx].ExePath + '" -X utf8 -u -m pdb "' + Path + '"',
-    DbgDir, err) then
+    DbgDir, err, DBG_PROMPT_PDB) then
   begin
     Msg(err, MB_OK or MB_ICONWARNING);
     Exit;
@@ -1765,11 +1929,75 @@ begin
   ScrollOutToEnd;
 end;
 
+{ 디버그 빌드(javac -g) 성공 후 jdb 를 띄우고 대상을 실행한다 }
+procedure LaunchJdb(const Path: UnicodeString; ProfIdx: Integer);
+var
+  err, cls, classFile: UnicodeString;
+begin
+  if (ProfIdx < 0) or (ProfIdx > High(Profiles)) then Exit;
+  if not ResolveDebugExe(Profiles[ProfIdx]) then
+  begin
+    Msg('jdb를 찾지 못했습니다.' + #13#10 +
+      'JDK의 bin 폴더(javac와 같은 폴더)나 PATH에 jdb.exe가 있어야 합니다.' + #13#10 +
+      '후보 경로는 profiles\' + Profiles[ProfIdx].Id + '.ini 의 DebugCandidates 에서 바꿀 수 있습니다.',
+      MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  DbgProf := ProfIdx;
+  DbgTarget := Path;
+  DbgDir := DirOf(Path);
+  cls := JavaClassNameOf(Path);
+  JdbMainClass := cls;
+  JdbReady := False;                    { 첫 프롬프트 전에는 명령을 보내지 않는다 }
+  JdbAwaitingPrompt := False;
+  JdbCollect := 0;
+  JdbVarsShown := False;
+  JdbExpectSourceLine := 0;
+  SetLength(JdbCmdQueue, 0);
+  AddOut('디버거 시작: ' + Profiles[ProfIdx].DebugExePath, 0);
+  AddOut('대상: ' + cls + '  (' + Path + ')', 0);
+  { 디버그 빌드 산출물 확인 (패키지가 있으면 하위 폴더에 생긴다) }
+  classFile := DbgDir + '\' +
+    StringReplace(cls, '.', '\', [rfReplaceAll]) + '.class';
+  if not FileExists(classFile) then
+    AddOut('경고: 클래스 파일이 없습니다: ' + classFile +
+      '  (디버그 빌드가 성공했는지 확인하세요)', 2);
+  FlushOut;                             { 프로세스 생성 전에 화면에 먼저 보인다 }
+  { -J-Dfile.encoding: jdb 자체 출력, -Dfile.encoding: 대상 프로그램 출력.
+    둘 다 UTF-8로 맞춰 채널의 UTF-8 송수신과 어긋나지 않게 한다. }
+  if not StartDebugChannel(hMain,
+    '"' + Profiles[ProfIdx].DebugExePath + '" -J-Dfile.encoding=UTF-8' +
+    ' -Dfile.encoding=UTF-8 -classpath "' + DbgDir + '"' +
+    ' -sourcepath "' + DbgDir + '" ' + cls,
+    DbgDir, err, DBG_PROMPT_JDB) then
+  begin
+    Msg(err, MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  DbgDriver := 'jdb';
+  DbgActive := True;
+  DbgStopped := False;
+  DbgExecPath := '';
+  DbgExecLine := 0;
+  ResetBreakpointNumbers;
+  StartDebugWatchdog;
+  AddOut('jdb 첫 프롬프트를 기다리는 중...', 1);
+  FlushOut;
+  if Length(Breakpoints) = 0 then
+    AddOut('중단점이 없습니다. 여백 클릭 또는 Ctrl+B로 중단점을 걸면 그 위치에서 멈춥니다.', 2);
+  SyncBreakpoints;                      { 큐에만 넣고 프롬프트 후 하나씩 전송 }
+  QueueJdbCmd('run');
+  UpdateStatus;
+  ScrollOutToEnd;
+end;
+
 procedure LaunchDebugger(const Path: UnicodeString; ProfIdx: Integer);
 begin
   if (ProfIdx < 0) or (ProfIdx > High(Profiles)) then Exit;
   if Profiles[ProfIdx].Debugger = 'pdb' then
     LaunchPdb(Path, ProfIdx)
+  else if Profiles[ProfIdx].Debugger = 'jdb' then
+    LaunchJdb(Path, ProfIdx)
   else
     LaunchGdb(Path, ProfIdx);
 end;
@@ -1786,10 +2014,12 @@ begin
       DbgStopped := False;
       DbgExecPath := '';
       DbgExecLine := 0;
-      { PdbCollect는 프롬프트 경계에서 정리한다 (수집 명령이 큐 앞에 있을 수 있음) }
+      { 수집 상태는 프롬프트 경계에서 정리한다 (수집 명령이 큐 앞에 있을 수 있음) }
       RefreshDebugMarkers;
       if DbgDriver = 'pdb' then
         QueuePdbCmd('continue')
+      else if DbgDriver = 'jdb' then
+        QueueJdbCmd('cont')
       else
         SendDbg('-exec-continue');
       UpdateStatus;
@@ -1806,10 +2036,11 @@ begin
   end;
   if not ResolveTarget(path, p) then Exit;
   if (p < 0) or (p > High(Profiles)) then Exit;
-  if (Profiles[p].Debugger <> 'gdb') and (Profiles[p].Debugger <> 'pdb') then
+  if (Profiles[p].Debugger <> 'gdb') and (Profiles[p].Debugger <> 'pdb') and
+    (Profiles[p].Debugger <> 'jdb') then
   begin
     Msg(Profiles[p].Name + ' 프로필은 아직 디버거를 지원하지 않습니다.' + #13#10 +
-      '현재 디버깅 지원: FPC, gfortran, FreeBASIC (gdb), Python (pdb)',
+      '현재 디버깅 지원: FPC, gfortran, FreeBASIC (gdb), Python (pdb), Java (jdb)',
       MB_OK or MB_ICONINFORMATION);
     Exit;
   end;
@@ -1826,10 +2057,16 @@ begin
   end;
   if not ResolveDebugExe(Profiles[p]) then
   begin
-    Msg('gdb를 찾지 못했습니다.' + #13#10 +
-      'FPC/FreeBASIC/gfortran 설치 폴더나 PATH에 gdb.exe가 있어야 합니다.' + #13#10 +
-      '후보 경로는 profiles\' + Profiles[p].Id + '.ini 의 DebugCandidates 에서 바꿀 수 있습니다.',
-      MB_OK or MB_ICONWARNING);
+    if Profiles[p].Debugger = 'jdb' then
+      Msg('jdb를 찾지 못했습니다.' + #13#10 +
+        'JDK의 bin 폴더(javac와 같은 폴더)나 PATH에 jdb.exe가 있어야 합니다.' + #13#10 +
+        '후보 경로는 profiles\' + Profiles[p].Id + '.ini 의 DebugCandidates 에서 바꿀 수 있습니다.',
+        MB_OK or MB_ICONWARNING)
+    else
+      Msg('gdb를 찾지 못했습니다.' + #13#10 +
+        'FPC/FreeBASIC/gfortran 설치 폴더나 PATH에 gdb.exe가 있어야 합니다.' + #13#10 +
+        '후보 경로는 profiles\' + Profiles[p].Id + '.ini 의 DebugCandidates 에서 바꿀 수 있습니다.',
+        MB_OK or MB_ICONWARNING);
     Exit;
   end;
   DoBuild(False, True);                 { 디버그 빌드 후 BuildDone 에서 LaunchDebugger }
@@ -1839,6 +2076,7 @@ procedure DebugStep(Action: Integer);
 const
   GdbCmds: array[0..2] of UnicodeString = ('-exec-next', '-exec-step', '-exec-finish');
   PdbCmds: array[0..2] of UnicodeString = ('next', 'step', 'return');
+  JdbCmds: array[0..2] of UnicodeString = ('next', 'step', 'step up');
   Labels: array[0..2] of UnicodeString = ('스텝 오버', '스텝 인', '스텝 아웃');
 begin
   if not DbgActive then
@@ -1859,6 +2097,8 @@ begin
   AddOut(Labels[Action], 1);
   if DbgDriver = 'pdb' then
     QueuePdbCmd(PdbCmds[Action])
+  else if DbgDriver = 'jdb' then
+    QueueJdbCmd(JdbCmds[Action])
   else
     SendDbg(GdbCmds[Action]);
   UpdateStatus;
@@ -2177,10 +2417,257 @@ begin
     PostMessageW(hMain, WM_DEBUG_LINES, 0, 0);
 end;
 
+{ jdb가 알려 주는 클래스/파일명으로 실제 소스 경로를 찾는다.
+  못 찾으면 빈 문자열 (JDK 내부 클래스 등으로 점프하면 안 된다). }
+function JdbResolveSource(const Func, FileName: UnicodeString): UnicodeString;
+var
+  cls, pkg, cand: UnicodeString;
+  i: Integer;
+begin
+  Result := '';
+  if FileName = '' then Exit;
+  if UnicodeCompareText(FileName, NameOf(DbgTarget)) = 0 then
+    Exit(DbgTarget);
+  cand := DbgDir + '\' + FileName;
+  if FileExists(cand) then Exit(cand);
+  { 패키지 클래스면 패키지 폴더 아래에서 찾는다 }
+  cls := Func;
+  for i := Length(cls) downto 1 do
+    if cls[i] = '.' then
+    begin
+      cls := Copy(cls, 1, i - 1);       { 메서드명 제거 }
+      Break;
+    end;
+  pkg := '';
+  for i := Length(cls) downto 1 do
+    if cls[i] = '.' then
+    begin
+      pkg := Copy(cls, 1, i - 1);
+      Break;
+    end;
+  if pkg <> '' then
+  begin
+    cand := DbgDir + '\' + StringReplace(pkg, '.', '\', [rfReplaceAll]) +
+      '\' + FileName;
+    if FileExists(cand) then Exit(cand);
+  end;
+end;
+
+{ jdb 프롬프트 경계: 수집 상태를 정리하고 큐의 다음 명령을 보낸다 }
+procedure HandleJdbPrompt;
+begin
+  if not DbgActive then Exit;
+  if not JdbReady then
+  begin
+    JdbReady := True;
+    AddOut('jdb 준비됨. 중단점을 걸고 실행합니다.', 1);
+  end;
+  JdbAwaitingPrompt := False;
+  if JdbCollect = 2 then
+  begin
+    if not JdbVarsShown then
+    begin
+      AddOut('[변수]', 0);
+      AddOut('  (표시할 변수가 없습니다)', 1);
+    end;
+    JdbCollect := 0;
+  end
+  else if JdbCollect = 1 then
+    JdbCollect := 0;                    { locals 명령 전송 시 2로 다시 설정됨 }
+  TrySendNextJdbCmd;
+end;
+
+procedure DrainJdbLines;
+var
+  line, t, target, srcPath: UnicodeString;
+  st: TMiStopped;
+  fr: TMiFrame;
+  v: TMiVar;
+  i, kind, done: Integer;
+begin
+  done := 0;
+  while (done < DBG_DRAIN_MAX) and PopDebugLine(line) do
+  begin
+    Inc(done);
+    DbgLastTick := GetTickCount64;
+    DbgWatchWarned := False;
+    { 프롬프트가 응답/대상 출력 앞에 붙어 와도 경계로 처리한다 }
+    if JdbPromptLength(line) > 0 then
+      HandleJdbPrompt;
+    t := JdbStripPrompt(line);
+    if Trim(t) = '' then
+      Continue;
+    { 중단 직후의 소스 표시 줄은 숨긴다 (에디터에 이미 표시됨) }
+    if (JdbExpectSourceLine > 0) and (JdbSourceLineNo(t) = JdbExpectSourceLine) then
+    begin
+      JdbExpectSourceLine := 0;
+      Continue;
+    end;
+    JdbExpectSourceLine := 0;
+    { 중단점 설정/연기/해제/실패 응답 }
+    if JdbBreakpointState(t, target, kind) then
+    begin
+      for i := 0 to High(Breakpoints) do
+        if Breakpoints[i].Spec = target then
+        begin
+          if kind = 1 then
+            Breakpoints[i].BpNo := 1
+          else if kind = 3 then
+            Breakpoints[i].BpNo := -2;  { 이번 세션에서 재시도 안 함 }
+          Break;
+        end;
+      if kind = 3 then
+        AddOut('jdb 오류: ' + t, 3)
+      else
+        AddOut(t, 1);
+      Continue;
+    end;
+    if t = 'It will be set after the class is loaded.' then
+    begin
+      AddOut(t, 1);
+      Continue;
+    end;
+    if Pos('Initializing jdb', t) = 1 then
+    begin
+      AddOut(t, 1);
+      Continue;
+    end;
+    if (t = 'run ' + JdbMainClass) or
+      (Pos('Set uncaught ', t) = 1) or (Pos('Set deferred uncaught ', t) = 1) then
+      Continue;                         { 실행 시작 안내 잡음 }
+    if Pos('VM Started', t) = 1 then
+    begin
+      AddOut(t, 1);
+      Continue;
+    end;
+    if (t = 'The application exited') or
+      (Pos('The application has been disconnected', t) = 1) then
+    begin
+      AddOut('대상 종료', 0);
+      EndDebugSession('');              { jdb도 함께 종료된다 }
+      Continue;
+    end;
+    if Pos('Exception occurred:', t) = 1 then
+    begin
+      AddOut(t, 3);
+      AddOut('예외로 중단됐습니다. F5(계속)를 누르면 프로그램이 종료됩니다.', 2);
+      Continue;                         { 바로 뒤 위치 줄에서 중단 처리 }
+    end;
+    { where 수집 중: 프레임 줄 파싱 }
+    if JdbCollect = 1 then
+    begin
+      if JdbParseFrame(t, fr) then
+      begin
+        srcPath := JdbResolveSource(fr.Func, fr.FileName);
+        if (srcPath <> '') and (fr.Line > 0) then
+          AddOut('  #' + IntToStr(fr.Level) + ' ' + fr.Func + '  (' +
+            fr.FileName + ':' + IntToStr(fr.Line) + ')',
+            0, NormPath(srcPath), fr.Line, 0)
+        else if fr.FileName <> '' then
+          AddOut('  #' + IntToStr(fr.Level) + ' ' + fr.Func + '  (' +
+            fr.FileName + ':' + IntToStr(fr.Line) + ')', 0)
+        else
+          AddOut('  #' + IntToStr(fr.Level) + ' ' + fr.Func, 0);
+        Continue;
+      end;
+      if Pos('No frames', t) = 1 then
+      begin
+        AddOut('  (호출 스택이 없습니다)', 1);
+        Continue;
+      end;
+    end;
+    { locals 수집 중 }
+    if JdbCollect = 2 then
+    begin
+      if t = 'Method arguments:' then
+      begin
+        if not JdbVarsShown then
+        begin
+          AddOut('[변수]', 0);
+          JdbVarsShown := True;
+        end;
+        AddOut('  (메서드 인자)', 1);
+        Continue;
+      end;
+      if t = 'Local variables:' then
+        Continue;
+      if Pos('Local variable information not available', t) = 1 then
+      begin
+        if not JdbVarsShown then
+        begin
+          AddOut('[변수]', 0);
+          JdbVarsShown := True;
+        end;
+        AddOut('  지역 변수 정보가 없습니다. 디버그 빌드(javac -g)가 필요합니다.', 2);
+        Continue;
+      end;
+      if JdbParseVar(t, v) then
+      begin
+        if not JdbVarsShown then
+        begin
+          AddOut('[변수]', 0);
+          JdbVarsShown := True;
+        end;
+        if v.TypeName <> '' then
+          AddOut('  ' + v.Name + ' = ' + v.Value + '  (' + v.TypeName + ')', 0)
+        else
+          AddOut('  ' + v.Name + ' = ' + v.Value, 0);
+        Continue;
+      end;
+    end;
+    { 중단 이벤트 }
+    if JdbParseStop(t, st) then
+    begin
+      DbgStopped := True;
+      srcPath := JdbResolveSource(st.Func, st.FileName);
+      AddOut('중단됨: ' + st.Func + '  ' + st.FileName + ':' +
+        IntToStr(st.Line), 0);
+      if srcPath <> '' then
+      begin
+        st.FileName := srcPath;
+        ShowStoppedLocation(st);
+      end
+      else
+      begin
+        DbgExecPath := '';
+        DbgExecLine := 0;
+        RefreshDebugMarkers;
+        AddOut('(소스 파일을 찾을 수 없어 위치 표시는 생략합니다: ' +
+          st.FileName + ')', 1);
+      end;
+      JdbExpectSourceLine := st.Line;
+      SyncBreakpoints;
+      AddOut('[호출 스택]', 0);
+      JdbVarsShown := False;
+      QueueJdbCmd('where', 1);          { 프롬프트 경계마다 하나씩 전송 }
+      QueueJdbCmd('locals', 2);
+      UpdateStatus;
+      Continue;
+    end;
+    if (Pos('Unable to ', t) = 1) or (Pos('Error:', t) = 1) or
+      (Pos('Unrecognized command', t) = 1) or
+      (Pos('Exception in thread', t) = 1) then
+    begin
+      AddOut(t, 3);
+      Continue;
+    end;
+    { 그 외: 대상 프로그램 출력(수집 중이면 jdb 안내로 간주) }
+    if JdbCollect <> 0 then
+      AddOut(t, 1)
+    else
+      AddOut(t, 0);
+  end;
+  ScrollOutToEnd;
+  if DebugQueueCount > 0 then
+    PostMessageW(hMain, WM_DEBUG_LINES, 0, 0);
+end;
+
 procedure DrainDebugLines;
 begin
   if DbgDriver = 'pdb' then
     DrainPdbLines
+  else if DbgDriver = 'jdb' then
+    DrainJdbLines
   else
     DrainGdbLines;
 end;
@@ -2200,15 +2687,19 @@ end;
 procedure DebugWatchdogTick;
 begin
   if (not DbgActive) or DbgWatchWarned then Exit;
-  if DbgStopped and (not PdbAwaitingPrompt) and (Length(PdbCmdQueue) = 0) then
+  if DbgStopped and (not PdbAwaitingPrompt) and (Length(PdbCmdQueue) = 0) and
+    (not JdbAwaitingPrompt) and (Length(JdbCmdQueue) = 0) then
     Exit;                              { 중단점에서 사용자 조작 대기 중 }
   if GetTickCount64 - DbgLastTick < DBG_WATCH_MS then Exit;
   DbgWatchWarned := True;
   if (DbgDriver = 'pdb') and (not PdbReady) then
     AddOut('pdb 첫 프롬프트가 10초째 오지 않습니다. Python 실행 파일 경로와 ' +
       '대상 파일 경로를 확인하세요. Shift+F5로 중지할 수 있습니다.', 2)
-  else if PdbCollect <> 0 then
-    AddOut('pdb 호출 스택/변수 수집 응답이 10초째 오지 않습니다. ' +
+  else if (DbgDriver = 'jdb') and (not JdbReady) then
+    AddOut('jdb 첫 프롬프트가 10초째 오지 않습니다. JDK의 jdb.exe 경로와 ' +
+      '메인 클래스명을 확인하세요. Shift+F5로 중지할 수 있습니다.', 2)
+  else if (PdbCollect <> 0) or (JdbCollect <> 0) then
+    AddOut('호출 스택/변수 수집 응답이 10초째 오지 않습니다. ' +
       'Shift+F5로 중지할 수 있습니다.', 2)
   else
     AddOut('디버거 응답이 10초째 없습니다. 대상이 오래 실행 중일 수도 있고, ' +

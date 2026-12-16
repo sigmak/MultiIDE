@@ -1,6 +1,6 @@
 # MultiIDE
 
-> **상태: 개발 재개 — 8단계, 버전 0.8.1**
+> **상태: 개발 재개 — 9단계, 버전 0.9.0**
 > 5단계까지 중단됐던 프로젝트를 다시 이어서 개발 중입니다. 완성된 제품은 아닙니다.
 > 알려진 한계는 [9. 현재 한계](#9-현재-한계-다음-단계)를 먼저 확인하세요.
 
@@ -12,7 +12,7 @@ Delphi 스타일의 **Windows 전용** 경량 IDE입니다. 하나의 에디터�
 - **폼 디자이너**: 툴박스 + 디자인 화면 + 속성 검사기, 다중 선택, 복사/붙여넣기, 실행 취소
 - **코드 생성**: 폼 모델(`.mfm`)에서 언어별 소스 생성, 사용자 코드는 건드리지 않음
 - **배포 exe**: Python(PyInstaller), Java(jpackage)용 배포 파일 만들기
-- **디버거**: gdb 연동(FPC/gfortran/FreeBASIC), pdb 연동(Python), 중단점·스텝 실행·변수/호출 스택 표시
+- **디버거**: gdb 연동(FPC/gfortran/FreeBASIC), pdb 연동(Python), jdb 연동(Java), 중단점·스텝 실행·변수/호출 스택 표시
 - **지원 컴파일러**: FPC, FreeBASIC, Borland C/C++ 5.5, g95, gfortran,
   OpenCOBOL/GnuCOBOL, Java(JDK), Python 3, C#/.NET Framework, VB.NET/.NET Framework
 
@@ -84,7 +84,7 @@ build.bat debug    (디버그)
 | `Pause` | `auto`(콘솔 exe면 실행 후 대기), `1`, `0` |
 | `ErrRe`, `ErrFile`, `ErrLine`, `ErrCol` | 오류 줄 정규식과 파일/줄/열 그룹 번호 |
 | `Lexer`, `Keywords0..3`, `Style.*` | 구문 강조(Lexilla 렉서 이름, 키워드, 스타일 번호) |
-| `Debugger`, `DebugBuild` | 디버거 종류(`gdb`/`pdb`), 디버그 정보 포함 빌드 명령 (아래 8장) |
+| `Debugger`, `DebugBuild` | 디버거 종류(`gdb`/`pdb`/`jdb`), 디버그 정보 포함 빌드 명령 (아래 8장) |
 | `DebugExe`, `DebugCandidates` | 디버거 실행 파일명과 후보 경로(`{exedir}`/`{exeroot}` 치환 가능) |
 
 명령 템플릿에서 쓸 수 있는 자리표시자: `{exe}` `{exedir}` `{exeroot}` `{file}` `{dir}` `{name}` `{out}`(= 소스와 같은 폴더의 `이름.exe`).
@@ -228,10 +228,11 @@ FPC, FreeBASIC, C, gfortran은 빌드(F7) 결과가 이미 exe입니다. Python�
 - Java에서 `java.sql` 같은 다른 모듈을 쓰면 `profiles\50-java.ini`의 `Pack` 줄에서 `--add-modules java.desktop`을 `--add-modules java.desktop,java.sql`처럼 고치세요. 명령은 프로필에서 마음대로 바꿀 수 있습니다.
 - 이 기능은 프로필의 `Pack`, `PackOut`, `PackGui`, `PackConsole`, `PackNote`, `PackDone` 항목으로 정의되어 있어 다른 컴파일러에도 추가할 수 있습니다.
 
-## 8. 디버거 (gdb / pdb)
+## 8. 디버거 (gdb / pdb / jdb)
 
-FPC, gfortran, FreeBASIC 프로필은 **gdb**로, Python 프로필은 **pdb**로 디버깅할 수 있습니다.
-gdb는 컴파일러 설치 폴더, 프로필의 `DebugCandidates` 후보 경로, PATH 순으로 찾습니다.
+FPC, gfortran, FreeBASIC 프로필은 **gdb**로, Python 프로필은 **pdb**로,
+Java 프로필은 **jdb**로 디버깅할 수 있습니다.
+디버거 실행 파일은 컴파일러 설치 폴더, 프로필의 `DebugCandidates` 후보 경로, PATH 순으로 찾습니다.
 찾지 못하면 안내 창이 뜨며, 후보 경로는 `profiles\*.ini`에서 바꿀 수 있습니다.
 
 | 키 | 동작 |
@@ -242,7 +243,7 @@ gdb는 컴파일러 설치 폴더, 프로필의 `DebugCandidates` 후보 경로,
 | Shift+F5 | 디버깅 중지 |
 
 - F5를 누르면 저장 → 디버그 빌드(프로필의 `DebugBuild`: FPC `-g -O-`, gfortran `-g -O0`,
-  FreeBASIC `-g`) → gdb 실행 → 중단점 삽입 → 대상 실행 순서로 진행됩니다.
+  FreeBASIC `-g`, Java `javac -g`) → 디버거 실행 → 중단점 삽입 → 대상 실행 순서로 진행됩니다.
 - 중단점에서 멈추면 해당 파일/줄로 이동하고 노란 화살표로 현재 실행 줄을 표시합니다.
   출력창에 **[호출 스택]**과 **[변수]**가 표시되며, 호출 스택 줄을 더블클릭하면 그 위치로 이동합니다.
 - 대상 프로그램의 콘솔 출력은 출력창에 함께 표시됩니다. 단, 대상 프로그램에
@@ -253,10 +254,23 @@ gdb는 컴파일러 설치 폴더, 프로필의 `DebugCandidates` 후보 경로,
   하나씩 보내며, 디버거 응답이 10초 이상 없으면 출력창에 안내가 표시됩니다.
   중단 시 지역 변수(dunder 이름 제외, 값은 200자까지)와 호출 스택이 출력창에 표시됩니다.
   예외로 중단되면 F5(계속)를 눌렀을 때 프로그램이 재시작됩니다(pdb 동작).
-- 테스트용 샘플: `samples/DebugTest_fpc.pas`, `samples/DebugTest_py.py`
-  (반복문/함수 안에 중단점을 걸어 보세요).
-- Java(jdb)는 다음 단계 예정이고, C#/VB.NET, BCC 5.5, g95,
-  OpenCOBOL/GnuCOBOL은 디버거를 지원하지 않습니다(디버그 시작 시 안내).
+- Java는 `javac -g` 디버그 빌드 후 JDK의 `jdb`를 실행합니다(javac와 같은
+  폴더에서 먼저 찾습니다). jdb 첫 프롬프트를 받은 뒤 중단점/실행/스텝/수집
+  명령을 프롬프트 경계마다 하나씩 보내며, 중단 시 `where`와 `locals`로
+  호출 스택과 지역 변수를 표시합니다. jdb와 대상 프로그램의 출력 인코딩은
+  UTF-8로 맞춥니다.
+  - jdb 중단점은 파일 경로가 아니라 **클래스명 기준**입니다. 클래스명은
+    파일명(확장자 제외)과 패키지 선언으로 유도하므로, 파일명과 다른 이름의
+    비공개 클래스 안 중단점은 걸리지 않습니다. 패키지가 있으면
+    `패키지.클래스`로 걸고, 클래스 파일은 소스 폴더 아래 패키지 폴더에
+    생깁니다.
+  - JDK 내부 클래스 등으로 스텝 인하면 소스 파일을 찾을 수 없어 위치
+    표시를 생략하고 호출 스택/변수만 표시합니다.
+  - 예외로 중단되면 F5(계속)를 눌렀을 때 프로그램이 종료됩니다.
+- 테스트용 샘플: `samples/DebugTest_fpc.pas`, `samples/DebugTest_py.py`,
+  `samples/DebugTest_java.java` (반복문/함수 안에 중단점을 걸어 보세요).
+- C#/VB.NET, BCC 5.5, g95, OpenCOBOL/GnuCOBOL은 디버거를 지원하지
+  않습니다(디버그 시작 시 안내).
 - 설계 검토 문서는 `docs/debugger-review.md` 참고.
 
 ## 9. 현재 한계 (다음 단계)
@@ -267,7 +281,7 @@ gdb는 컴파일러 설치 폴더, 프로필의 `DebugCandidates` 후보 경로,
 - **VB.NET 생성기는 컴파일러(`vbc`)가 없는 환경에서 작성되어 컴파일 검증을 하지 못했습니다.** 오류가 나면 알려 주세요. (C#은 Mono의 `mcs`로 컴파일·실행까지 확인했습니다.)
 - BCC 5.5는 mingw gcc(C89)로 검증했고, 공용 컨트롤(`commctrl.h`)을 쓰는 코드는 BCC 5.5의 `import32.lib`에 `comctl32`가 포함된 환경을 가정합니다.
 - 이번 단계의 PowerShell 도구(OCX 정보 조회, .NET 컨트롤 찾기)와 시작 화면/정보 창은 이 환경에서 실행해 보지 못했습니다.
-- 자동완성은 없습니다. 디버거는 gdb(FPC/gfortran/FreeBASIC)와 pdb(Python)를 지원하며, 대상 프로그램 입력 전송과 조사식은 아직 없습니다.
+- 자동완성은 없습니다. 디버거는 gdb(FPC/gfortran/FreeBASIC), pdb(Python), jdb(Java)를 지원하며, 대상 프로그램 입력 전송과 조사식은 아직 없습니다.
 - 6단계에서 추가한 Win32 ListView/TabControl/NumericUpDown/RichText 생성 코드와 .NET 전용 컨트롤 6종은 아직 실제 Windows 환경에서 충분히 검증되지 않았습니다.
 
 ## 10. 저장소 구조
@@ -281,7 +295,7 @@ gdb는 컴파일러 설치 폴더, 프로필의 `DebugCandidates` 후보 경로,
 | `uFormModel.pas` | 언어 중립 폼 모델(`.mfm`) |
 | `uProfile.pas` | 컴파일러 프로필 로드와 명령어 치환 |
 | `uBuild.pas` | 컴파일러를 별도 스레드에서 실행 |
-| `uDebug.pas` | 디버거(gdb MI / pdb) 양방향 채널과 응답 파서 |
+| `uDebug.pas` | 디버거(gdb MI / pdb / jdb) 양방향 채널과 응답 파서 |
 | `uSci.pas` | Scintilla 메시지/상수 정의 |
 | `uSplash.pas` | 시작 화면, 정보 창, 앱 아이콘(GDI 직접 그리기) |
 | `uIni.pas`, `uUtil.pas` | INI 파서, 파일/인코딩/경로 유틸 |
