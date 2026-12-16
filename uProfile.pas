@@ -36,6 +36,11 @@ type
     TabWidth: Integer;
     UseTabs: Boolean;
     ExePath: UnicodeString;               { 확인된 컴파일러 경로 }
+    Debugger: UnicodeString;              { 디버거 종류 (gdb 등, 없으면 디버깅 미지원) }
+    DebugBuildCmd: UnicodeString;         { 디버그 정보 포함 빌드 명령 (없으면 Build 재사용) }
+    DebugExeName: UnicodeString;          { 디버거 실행 파일명 (gdb.exe 등) }
+    DebugCandidates: UnicodeString;       { 디버거 후보 경로 ({exedir}/{exeroot} 치환 가능) }
+    DebugExePath: UnicodeString;          { 확인된 디버거 경로 }
   end;
 
 var
@@ -44,6 +49,7 @@ var
 procedure LoadProfiles(const Dir: UnicodeString);
 function ProfileForExt(const Ext: UnicodeString): Integer;
 function ResolveExe(var P: TProfile; const Saved: UnicodeString): Boolean;
+function ResolveDebugExe(var P: TProfile): Boolean;
 function ExpandCmd(const Tpl: UnicodeString; const P: TProfile;
   const FilePath: UnicodeString; const AFlags: UnicodeString = ''): UnicodeString;
 procedure ReadDirectives(const Path: UnicodeString; out HasFlags: Boolean;
@@ -116,6 +122,11 @@ begin
   Result.TabWidth := Ini.GetInt(S, 'TabWidth', 4);
   Result.UseTabs := Ini.GetInt(S, 'UseTabs', 0) <> 0;
   Result.ExePath := '';
+  Result.Debugger := LowerCase(Ini.Get(S, 'Debugger', ''));
+  Result.DebugBuildCmd := Ini.Get(S, 'DebugBuild', '');
+  Result.DebugExeName := Ini.Get(S, 'DebugExe', '');
+  Result.DebugCandidates := Ini.Get(S, 'DebugCandidates', '');
+  Result.DebugExePath := '';
   SetLength(Result.Styles, 0);
   ParseStyles(Ini.Get(S, 'Style.Comment', ''), KIND_COMMENT, Result);
   ParseStyles(Ini.Get(S, 'Style.Number', ''), KIND_NUMBER, Result);
@@ -214,6 +225,55 @@ begin
   if P.ExeName <> '' then
     P.ExePath := FindInPath(P.ExeName, P.IgnorePath);
   Result := P.ExePath <> '';
+end;
+
+{ 디버거 실행 파일 탐색: 컴파일러 폴더 -> DebugCandidates -> PATH 순서.
+  후보 경로의 {exedir}/{exeroot} 는 컴파일러 경로 기준으로 치환한다. }
+function ResolveDebugExe(var P: TProfile): Boolean;
+var
+  i, st: Integer;
+  list, c, r: UnicodeString;
+begin
+  P.DebugExePath := '';
+  if P.DebugExeName = '' then Exit(False);
+  if P.ExePath <> '' then
+  begin
+    c := DirOf(P.ExePath) + '\' + P.DebugExeName;
+    if FileExists(c) then
+    begin
+      P.DebugExePath := c;
+      Exit(True);
+    end;
+  end;
+  list := P.DebugCandidates;
+  st := 1;
+  for i := 1 to Length(list) + 1 do
+    if (i > Length(list)) or (list[i] = ';') then
+    begin
+      c := Trim(Copy(list, st, i - st));
+      st := i + 1;
+      if c = '' then Continue;
+      if P.ExePath <> '' then
+      begin
+        c := UnicodeStringReplace(c, '{exeroot}', DirOf(DirOf(P.ExePath)),
+          [rfReplaceAll, rfIgnoreCase]);
+        c := UnicodeStringReplace(c, '{exedir}', DirOf(P.ExePath),
+          [rfReplaceAll, rfIgnoreCase]);
+      end;
+      c := ExpandEnv(c);
+      r := '';
+      if (Pos('*', c) > 0) or (Pos('?', c) > 0) then
+        r := GlobFirst(c)
+      else if FileExists(c) then
+        r := c;
+      if r <> '' then
+      begin
+        P.DebugExePath := r;
+        Exit(True);
+      end;
+    end;
+  P.DebugExePath := FindInPath(P.DebugExeName, '');
+  Result := P.DebugExePath <> '';
 end;
 
 function OutExePath(const FilePath: UnicodeString): UnicodeString;

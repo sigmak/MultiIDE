@@ -11,7 +11,7 @@ implementation
 
 uses
   Windows, SysUtils, CommCtrl, CommDlg, ShellAPI, RegExpr,
-  uSci, uUtil, uIni, uProfile, uBuild, uFormModel, uCodeGen, uDesigner, uSplash;
+  uSci, uUtil, uIni, uProfile, uBuild, uDebug, uFormModel, uCodeGen, uDesigner, uSplash;
 
 const
   CLS_MAIN = 'MultiIDEMainWnd';
@@ -30,6 +30,12 @@ const
   IDM_ABOUT = 181;
   IDM_NEWFORM = 107;  IDM_TOGGLE = 163;  IDM_PACK = 146;
   IDM_REGSVR = 164;  IDM_OCXINFO = 165;  IDM_NETTYPES = 166;
+  IDM_DBG_START = 151;  IDM_DBG_CONT = 152;  IDM_DBG_OVER = 153;
+  IDM_DBG_IN = 154;  IDM_DBG_OUT = 155;  IDM_DBG_STOP = 156;
+  IDM_DBG_BP = 157;  IDM_DBG_CLEARBP = 158;
+
+  MARK_BP = 1;    { 중단점 마커 번호 }
+  MARK_EXEC = 2;  { 현재 실행 줄 마커 번호 }
 
   SS_CENTERIMAGE_ = $200;
 
@@ -46,6 +52,12 @@ type
     Kind: Integer;             { 0 = 코드, 1 = 폼 디자이너(.mfm) }
     Form: TFormModel;
     CodePath: UnicodeString;   { 폼에 대응하는 소스 파일 }
+  end;
+
+  TBreakpoint = record
+    Path: UnicodeString;
+    Line: Integer;        { 1부터 }
+    GdbNo: Integer;       { gdb 중단점 번호 (0 = 아직 삽입 안 됨, -1 = 삽입 응답 대기) }
   end;
 
   TOutLine = record
@@ -84,6 +96,16 @@ var
   BuildErrs, BuildWarns: Integer;
   PendingRun: Boolean = False;
   PackMode: Boolean = False;
+  PendingDebug: Boolean = False;   { 디버그 빌드 성공 시 gdb 시작 }
+  Breakpoints: array of TBreakpoint;
+  DbgActive: Boolean = False;      { gdb 세션 진행 중 }
+  DbgStopped: Boolean = False;     { 대상이 중단 상태 }
+  DbgProf: Integer = -1;
+  DbgTarget: UnicodeString;        { 디버깅 중인 소스 파일 }
+  DbgDir: UnicodeString;
+  DbgExecPath: UnicodeString;      { 현재 실행 줄 파일 (없으면 빈 문자열) }
+  DbgExecLine: Integer = 0;
+  hMenuMain: HMENU = 0;
   PackOutPath: UnicodeString;
   BuildStartTick: QWord;
 
@@ -116,6 +138,9 @@ end;
 
 procedure DoLayout; forward;
 function OpenForm(const Path: UnicodeString): Integer; forward;
+procedure RefreshDebugMarkers; forward;
+procedure LaunchGdb(const Path: UnicodeString; ProfIdx: Integer); forward;
+procedure DebugStop; forward;
 
 procedure LoadSettings;
 var
@@ -179,6 +204,17 @@ begin
   Sci(hSci, SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
   w := SendStr(hSci, SCI_TEXTWIDTH, STYLE_LINENUMBER, '_99999');
   Sci(hSci, SCI_SETMARGINWIDTHN, 0, w);
+  { 중단점/실행 줄 마커 여백 (여백 1) }
+  Sci(hSci, SCI_MARKERDEFINE, MARK_BP, SC_MARK_CIRCLE);
+  Sci(hSci, SCI_MARKERSETFORE, MARK_BP, RGBc(255, 255, 255));
+  Sci(hSci, SCI_MARKERSETBACK, MARK_BP, RGBc(220, 0, 0));
+  Sci(hSci, SCI_MARKERDEFINE, MARK_EXEC, SC_MARK_ARROW);
+  Sci(hSci, SCI_MARKERSETFORE, MARK_EXEC, RGBc(0, 0, 0));
+  Sci(hSci, SCI_MARKERSETBACK, MARK_EXEC, RGBc(255, 210, 0));
+  Sci(hSci, SCI_SETMARGINTYPEN, 1, SC_MARGIN_SYMBOL);
+  Sci(hSci, SCI_SETMARGINWIDTHN, 1, S(16));
+  Sci(hSci, SCI_SETMARGINMASKN, 1, (1 shl MARK_BP) or (1 shl MARK_EXEC));
+  Sci(hSci, SCI_SETMARGINSENSITIVEN, 1, 1);
 end;
 
 { 현재 문서에 렉서와 키워드를 적용 (렉서는 문서 단위) }
@@ -265,7 +301,12 @@ begin
   pos := Sci(hSci, SCI_GETCURRENTPOS);
   ln := Sci(hSci, SCI_LINEFROMPOSITION, pos) + 1;
   col := Sci(hSci, SCI_GETCOLUMN, pos) + 1;
-  SetStatus(0, '  줄 ' + IntToStr(ln) + ', 열 ' + IntToStr(col));
+  if DbgActive and DbgStopped then
+    SetStatus(0, '  디버거 중단됨 - 줄 ' + IntToStr(ln) + ', 열 ' + IntToStr(col))
+  else if DbgActive then
+    SetStatus(0, '  디버거 실행 중 - 줄 ' + IntToStr(ln) + ', 열 ' + IntToStr(col))
+  else
+    SetStatus(0, '  줄 ' + IntToStr(ln) + ', 열 ' + IntToStr(col));
   if Docs[Cur].CodePage = SC_CP_UTF8 then SetStatus(1, 'UTF-8')
   else SetStatus(1, 'ANSI (' + IntToStr(Docs[Cur].CodePage) + ')');
   if (Docs[Cur].Prof >= 0) and (Docs[Cur].Prof <= High(Profiles)) then
@@ -341,6 +382,7 @@ begin
   DoLayout;
   UpdateCaption;
   UpdateStatus;
+  if Docs[Idx].Kind = 0 then RefreshDebugMarkers;
   if Docs[Idx].Kind = 1 then DesignerFocus else SetFocus(hSci);
 end;
 
@@ -1184,10 +1226,10 @@ begin
   if ResolveTarget(path, p) then DoRun(path, p);
 end;
 
-procedure DoBuild(RunAfter: Boolean);
+procedure DoBuild(RunAfter: Boolean; DebugMode: Boolean = False);
 var
   p: Integer;
-  cmd, path, fl, autoFl: UnicodeString;
+  cmd, path, fl, autoFl, tpl: UnicodeString;
   hasFl, gui: Boolean;
 begin
   if BuildBusy then
@@ -1202,7 +1244,10 @@ begin
     Exit;
   end;
   if not SaveAllModified then Exit;
-  if Profiles[p].BuildCmd = '' then
+  tpl := Profiles[p].BuildCmd;
+  if DebugMode and (Profiles[p].DebugBuildCmd <> '') then
+    tpl := Profiles[p].DebugBuildCmd;
+  if tpl = '' then
   begin
     if RunAfter then DoRun(path, p);
     Exit;
@@ -1214,11 +1259,12 @@ begin
   BuildDir := DirOf(path);
   BuildErrs := 0;
   BuildWarns := 0;
-  PendingRun := RunAfter;
+  PendingRun := RunAfter and not DebugMode;
+  PendingDebug := DebugMode;
   ReadDirectives(path, hasFl, fl, gui, autoFl);
   if not hasFl then fl := Profiles[p].Flags;
   if autoFl <> '' then fl := Trim(fl + ' ' + autoFl);
-  cmd := ExpandCmd(Profiles[p].BuildCmd, Profiles[p], path, fl);
+  cmd := ExpandCmd(tpl, Profiles[p], path, fl);
   ClearOut;
   AddOut('> ' + cmd, 0);
   if ReErr = nil then ReErr := TRegExpr.Create;
@@ -1322,7 +1368,12 @@ begin
   begin
     AddOut('빌드 성공 (' + secs + '초, 경고 ' + IntToStr(BuildWarns) + ')', 0);
     ScrollOutToEnd;
-    if PendingRun then DoRun(BuildTarget, BuildProf);
+    if PendingDebug then
+    begin
+      PendingDebug := False;
+      LaunchGdb(BuildTarget, BuildProf);
+    end
+    else if PendingRun then DoRun(BuildTarget, BuildProf);
   end
   else
   begin
@@ -1334,6 +1385,420 @@ begin
     ScrollOutToEnd;
   end;
   PendingRun := False;
+  PendingDebug := False;
+end;
+
+
+{ ---------------------------------------------------------------- 디버거 (gdb MI) }
+
+function NormPath(const Path: UnicodeString): UnicodeString;
+begin
+  Result := FullPath(StringReplace(Path, '/', '\', [rfReplaceAll]));
+end;
+
+function FindBreakpoint(const Path: UnicodeString; Line: Integer): Integer;
+var
+  i: Integer;
+begin
+  Result := -1;
+  for i := 0 to High(Breakpoints) do
+    if (Breakpoints[i].Line = Line) and
+      (UnicodeCompareText(NormPath(Breakpoints[i].Path), NormPath(Path)) = 0) then
+      Exit(i);
+end;
+
+{ 현재 문서의 중단점/실행 줄 마커를 다시 그린다 }
+procedure RefreshDebugMarkers;
+var
+  i: Integer;
+begin
+  if (Cur < 0) or (Cur > High(Docs)) or (Docs[Cur].Kind <> 0) then Exit;
+  Sci(hSci, SCI_MARKERDELETEALL, MARK_BP);
+  Sci(hSci, SCI_MARKERDELETEALL, MARK_EXEC);
+  if Docs[Cur].Path <> '' then
+    for i := 0 to High(Breakpoints) do
+      if UnicodeCompareText(NormPath(Breakpoints[i].Path), NormPath(Docs[Cur].Path)) = 0 then
+        Sci(hSci, SCI_MARKERADD, Breakpoints[i].Line - 1, MARK_BP);
+  if (DbgExecPath <> '') and (DbgExecLine > 0) and (Docs[Cur].Path <> '') and
+    (UnicodeCompareText(NormPath(DbgExecPath), NormPath(Docs[Cur].Path)) = 0) then
+    Sci(hSci, SCI_MARKERADD, DbgExecLine - 1, MARK_EXEC);
+end;
+
+procedure SendMi(const Cmd: UnicodeString);
+begin
+  if not SendDebugLine(Cmd) then
+    AddOut('디버거에 명령을 보낼 수 없습니다: ' + Cmd, 3);
+end;
+
+{ 아직 gdb 에 삽입되지 않은 중단점을 모두 삽입한다 }
+procedure SyncBreakpointsToGdb;
+var
+  i: Integer;
+begin
+  if not DbgActive then Exit;
+  for i := 0 to High(Breakpoints) do
+    if Breakpoints[i].GdbNo = 0 then
+    begin
+      Breakpoints[i].GdbNo := -1;       { 삽입 응답 대기 }
+      SendMi('-break-insert ' + MiQuote(Breakpoints[i].Path + ':' +
+        IntToStr(Breakpoints[i].Line)));
+    end;
+end;
+
+procedure ToggleBreakpoint(Line1: Integer);
+var
+  idx, i: Integer;
+  path: UnicodeString;
+begin
+  if (Cur < 0) or (Cur > High(Docs)) then Exit;
+  if Docs[Cur].Kind = 1 then
+  begin
+    Msg('폼 디자이너에서는 중단점을 걸 수 없습니다. F12로 소스 화면으로 전환하세요.');
+    Exit;
+  end;
+  path := Docs[Cur].Path;
+  if path = '' then
+  begin
+    Msg('먼저 파일을 저장한 뒤 중단점을 거세요.');
+    Exit;
+  end;
+  if Line1 <= 0 then
+    Line1 := Integer(Sci(hSci, SCI_LINEFROMPOSITION, Sci(hSci, SCI_GETCURRENTPOS))) + 1;
+  idx := FindBreakpoint(path, Line1);
+  if idx >= 0 then
+  begin
+    if DbgActive and (Breakpoints[idx].GdbNo > 0) then
+      SendMi('-break-delete ' + IntToStr(Breakpoints[idx].GdbNo));
+    for i := idx to High(Breakpoints) - 1 do
+      Breakpoints[i] := Breakpoints[i + 1];
+    SetLength(Breakpoints, Length(Breakpoints) - 1);
+    AddOut('중단점 해제: ' + NameOf(path) + ':' + IntToStr(Line1), 1);
+  end
+  else
+  begin
+    SetLength(Breakpoints, Length(Breakpoints) + 1);
+    Breakpoints[High(Breakpoints)].Path := path;
+    Breakpoints[High(Breakpoints)].Line := Line1;
+    Breakpoints[High(Breakpoints)].GdbNo := 0;
+    AddOut('중단점 설정: ' + NameOf(path) + ':' + IntToStr(Line1), 1);
+    if DbgActive and DbgStopped then
+      SyncBreakpointsToGdb
+    else if DbgActive then
+      AddOut('실행 중이라 다음 중단 시점부터 적용됩니다.', 1);
+  end;
+  RefreshDebugMarkers;
+  ScrollOutToEnd;
+end;
+
+procedure ClearAllBreakpoints;
+begin
+  if Length(Breakpoints) = 0 then Exit;
+  if DbgActive and DbgStopped then
+    SendMi('-break-delete');            { 번호 없이 부르면 전체 삭제 }
+  SetLength(Breakpoints, 0);
+  RefreshDebugMarkers;
+  AddOut('모든 중단점을 해제했습니다.', 1);
+  ScrollOutToEnd;
+end;
+
+procedure ResetBreakpointNumbers;
+var
+  i: Integer;
+begin
+  for i := 0 to High(Breakpoints) do
+    Breakpoints[i].GdbNo := 0;
+end;
+
+procedure EndDebugSession(const Why: UnicodeString);
+begin
+  if Why <> '' then
+    AddOut(Why, 0);
+  DbgActive := False;
+  DbgStopped := False;
+  DbgExecPath := '';
+  DbgExecLine := 0;
+  ResetBreakpointNumbers;
+  RefreshDebugMarkers;
+  UpdateStatus;
+  ScrollOutToEnd;
+end;
+
+procedure DebugStop;
+begin
+  if not DbgActive then Exit;
+  if DbgStopped then
+    SendMi('-gdb-exit')
+  else
+    KillDebugChannel;                   { 실행 중에는 강제 종료 (대상이 남을 수 있음) }
+  EndDebugSession('디버깅을 중지했습니다.');
+end;
+
+{ 디버그 빌드 성공 후 gdb 를 띄우고 대상을 실행한다 }
+procedure LaunchGdb(const Path: UnicodeString; ProfIdx: Integer);
+var
+  exe, err: UnicodeString;
+begin
+  if (ProfIdx < 0) or (ProfIdx > High(Profiles)) then Exit;
+  exe := OutExePath(Path);
+  if not FileExists(exe) then
+  begin
+    AddOut('디버그 대상 실행 파일이 없습니다: ' + exe, 3);
+    ScrollOutToEnd;
+    Exit;
+  end;
+  if not ResolveDebugExe(Profiles[ProfIdx]) then
+  begin
+    Msg('gdb를 찾지 못했습니다.' + #13#10 +
+      'FPC/FreeBASIC/gfortran 설치 폴더나 PATH에 gdb.exe가 있어야 합니다.' + #13#10 +
+      '후보 경로는 profiles\' + Profiles[ProfIdx].Id + '.ini 의 DebugCandidates 에서 바꿀 수 있습니다.',
+      MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  DbgProf := ProfIdx;
+  DbgTarget := Path;
+  DbgDir := DirOf(Path);
+  if not StartDebugChannel(hMain,
+    '"' + Profiles[ProfIdx].DebugExePath + '" --interpreter=mi2 --quiet', DbgDir, err) then
+  begin
+    Msg(err, MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  DbgActive := True;
+  DbgStopped := False;
+  DbgExecPath := '';
+  DbgExecLine := 0;
+  ResetBreakpointNumbers;
+  AddOut('디버거 시작: ' + Profiles[ProfIdx].DebugExePath, 0);
+  AddOut('대상: ' + exe, 0);
+  if Length(Breakpoints) = 0 then
+    AddOut('중단점이 없습니다. 여백 클릭 또는 Ctrl+B로 중단점을 걸면 그 위치에서 멈춥니다.', 2);
+  SendMi('-gdb-set confirm off');
+  SendMi('-environment-cd ' + MiQuote(DbgDir));
+  SendMi('-file-exec-and-symbols ' + MiQuote(exe));
+  SyncBreakpointsToGdb;
+  SendMi('-exec-run');
+  UpdateStatus;
+  ScrollOutToEnd;
+end;
+
+procedure DebugStartOrContinue;
+var
+  path: UnicodeString;
+  p: Integer;
+begin
+  if DbgActive then
+  begin
+    if DbgStopped then
+    begin
+      DbgStopped := False;
+      DbgExecPath := '';
+      DbgExecLine := 0;
+      RefreshDebugMarkers;
+      SendMi('-exec-continue');
+      UpdateStatus;
+    end
+    else
+      AddOut('대상이 실행 중입니다. 중단점에서 멈추거나 Shift+F5로 중지하세요.', 1);
+    ScrollOutToEnd;
+    Exit;
+  end;
+  if BuildBusy then
+  begin
+    Msg('이미 빌드가 진행 중입니다.');
+    Exit;
+  end;
+  if not ResolveTarget(path, p) then Exit;
+  if (p < 0) or (p > High(Profiles)) then Exit;
+  if Profiles[p].Debugger <> 'gdb' then
+  begin
+    Msg(Profiles[p].Name + ' 프로필은 아직 디버거를 지원하지 않습니다.' + #13#10 +
+      '현재 gdb 디버깅 지원: FPC, gfortran, FreeBASIC', MB_OK or MB_ICONINFORMATION);
+    Exit;
+  end;
+  if not EnsureExe(p) then Exit;
+  if not ResolveDebugExe(Profiles[p]) then
+  begin
+    Msg('gdb를 찾지 못했습니다.' + #13#10 +
+      'FPC/FreeBASIC/gfortran 설치 폴더나 PATH에 gdb.exe가 있어야 합니다.' + #13#10 +
+      '후보 경로는 profiles\' + Profiles[p].Id + '.ini 의 DebugCandidates 에서 바꿀 수 있습니다.',
+      MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  DoBuild(False, True);                 { 디버그 빌드 후 BuildDone 에서 LaunchGdb }
+end;
+
+procedure DebugStep(const MiCmd, LabelText: UnicodeString);
+begin
+  if not DbgActive then
+  begin
+    Msg('디버깅 중이 아닙니다. F5로 디버깅을 시작하세요.');
+    Exit;
+  end;
+  if not DbgStopped then
+  begin
+    AddOut('대상이 실행 중이라 스텝 실행을 할 수 없습니다.', 1);
+    ScrollOutToEnd;
+    Exit;
+  end;
+  DbgStopped := False;
+  DbgExecPath := '';
+  DbgExecLine := 0;
+  RefreshDebugMarkers;
+  AddOut(LabelText, 1);
+  SendMi(MiCmd);
+  UpdateStatus;
+  ScrollOutToEnd;
+end;
+
+procedure ShowStoppedLocation(const St: TMiStopped);
+var
+  o: TOutLine;
+  path: UnicodeString;
+begin
+  DbgExecPath := '';
+  DbgExecLine := 0;
+  if (St.FileName <> '') and (St.Line > 0) then
+  begin
+    path := St.FileName;
+    if not ((Length(path) > 1) and (path[2] = ':')) then
+      path := DbgDir + '\' + path;
+    DbgExecPath := NormPath(path);
+    DbgExecLine := St.Line;
+    o.Text := '';
+    o.Path := DbgExecPath;
+    o.Sev := 0;
+    o.Line := St.Line;
+    o.Col := 0;
+    JumpTo(o);
+  end;
+  RefreshDebugMarkers;
+end;
+
+procedure DrainDebugLines;
+var
+  line, txt, seg: UnicodeString;
+  kind: WideChar;
+  st: TMiStopped;
+  vars: TMiVars;
+  frames: TMiFrames;
+  i, no, p: Integer;
+begin
+  while PopDebugLine(line) do
+  begin
+    if (line = '') or (line = '(gdb)') then
+      Continue;
+    if MiParseStopped(line, st) then
+    begin
+      if (Pos('exited', st.Reason) = 1) then
+      begin
+        if st.ExitCode <> '' then
+          AddOut('대상 종료 (종료 코드 ' + st.ExitCode + ')', 0)
+        else
+          AddOut('대상 종료 (' + st.Reason + ')', 0);
+        SendMi('-gdb-exit');
+        EndDebugSession('');
+      end
+      else
+      begin
+        DbgStopped := True;
+        AddOut('중단됨: ' + st.Reason + '  ' + st.Func + '  ' +
+          NameOf(st.FileName) + ':' + IntToStr(st.Line), 0);
+        ShowStoppedLocation(st);
+        SyncBreakpointsToGdb;
+        SendMi('-stack-list-frames');
+        SendMi('-stack-list-variables --simple-values');
+        UpdateStatus;
+      end;
+    end
+    else if Pos('*running', line) = 1 then
+    begin
+      DbgStopped := False;
+      UpdateStatus;
+    end
+    else if Pos('^done', line) = 1 then
+    begin
+      no := MiBreakpointNumber(line);
+      if no > 0 then
+      begin
+        for i := 0 to High(Breakpoints) do
+          if Breakpoints[i].GdbNo = -1 then
+          begin
+            Breakpoints[i].GdbNo := no;
+            Break;
+          end;
+      end
+      else if Pos('stack=[', line) > 0 then
+      begin
+        MiParseFrames(line, frames);
+        AddOut('[호출 스택]', 0);
+        for i := 0 to High(frames) do
+          if frames[i].FileName <> '' then
+            AddOut('  #' + IntToStr(frames[i].Level) + ' ' + frames[i].Func + '  (' +
+              NameOf(frames[i].FileName) + ':' + IntToStr(frames[i].Line) + ')',
+              0, NormPath(frames[i].FileName), frames[i].Line, 0)
+          else
+            AddOut('  #' + IntToStr(frames[i].Level) + ' ' + frames[i].Func, 0);
+      end
+      else if Pos('variables=[', line) > 0 then
+      begin
+        MiParseVariables(line, vars);
+        AddOut('[변수]', 0);
+        if Length(vars) = 0 then
+          AddOut('  (표시할 변수가 없습니다)', 1);
+        for i := 0 to High(vars) do
+        begin
+          txt := '  ' + vars[i].Name + ' = ' + vars[i].Value;
+          if vars[i].TypeName <> '' then
+            txt := txt + '  (' + vars[i].TypeName + ')';
+          AddOut(txt, 0);
+        end;
+      end;
+    end
+    else if Pos('^error', line) = 1 then
+    begin
+      AddOut('gdb 오류: ' + MiField(line, 'msg'), 3);
+      for i := 0 to High(Breakpoints) do
+        if Breakpoints[i].GdbNo = -1 then
+        begin
+          Breakpoints[i].GdbNo := 0;    { 삽입 실패한 중단점은 다음 기회에 재시도 }
+          Break;
+        end;
+    end
+    else if MiStreamText(line, kind, txt) then
+    begin
+      { 대상 출력(@)과 gdb 콘솔 출력(~)을 줄 단위로 표시 }
+      while txt <> '' do
+      begin
+        p := Pos(#10, txt);
+        if p = 0 then
+        begin
+          seg := txt;
+          txt := '';
+        end
+        else
+        begin
+          seg := Copy(txt, 1, p - 1);
+          Delete(txt, 1, p);
+        end;
+        if (Length(seg) > 0) and (seg[Length(seg)] = #13) then
+          SetLength(seg, Length(seg) - 1);
+        if seg <> '' then
+          if kind = '@' then AddOut(seg, 0) else AddOut(seg, 1);
+      end;
+    end;
+    { 그 외 비동기 통지(=thread-group-added 등)는 무시 }
+  end;
+  ScrollOutToEnd;
+end;
+
+procedure DebugChannelDone(ExitCode: DWORD);
+begin
+  DrainDebugLines;
+  if DbgActive then
+  begin
+    AddOut('디버거가 종료됐습니다 (종료 코드 ' + IntToStr(Integer(ExitCode)) + ').', 2);
+    EndDebugSession('');
+  end;
 end;
 
 { ---------------------------------------------------------------- 정보 창 / DLL·OCX 도구 }
@@ -1580,6 +2045,16 @@ begin
   AddItem(m, IDM_NEXTERR, '다음 오류/경고(&N)' + #9 + 'F8');
   AppendMenuW(mb, MF_POPUP, m, '빌드(&B)');
   m := CreatePopupMenu;
+  AddItem(m, IDM_DBG_START, '디버그 시작/계속(&D)' + #9 + 'F5');
+  AddItem(m, IDM_DBG_OVER, '스텝 오버(&O)' + #9 + 'F10');
+  AddItem(m, IDM_DBG_IN, '스텝 인(&I)' + #9 + 'F11');
+  AddItem(m, IDM_DBG_OUT, '스텝 아웃(&U)' + #9 + 'Shift+F11');
+  AddItem(m, IDM_DBG_STOP, '디버깅 중지(&S)' + #9 + 'Shift+F5');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
+  AddItem(m, IDM_DBG_BP, '중단점 설정/해제(&B)' + #9 + 'Ctrl+B');
+  AddItem(m, IDM_DBG_CLEARBP, '모든 중단점 해제(&C)');
+  AppendMenuW(mb, MF_POPUP, m, '디버그(&D)');
+  m := CreatePopupMenu;
   AddItem(m, IDM_SETEXE, '컴파일러 경로 지정(&P)...');
   AddItem(m, IDM_RELOAD, '프로필 다시 읽기(&L)');
   AppendMenuW(m, MF_SEPARATOR, 0, nil);
@@ -1595,7 +2070,7 @@ end;
 
 procedure MakeAccel;
 var
-  a: array[0..11] of ACCEL;
+  a: array[0..17] of ACCEL;
   procedure A1(i: Integer; Virt: Byte; Key, Cmd: Word);
   begin
     a[i].fVirt := Virt or FVIRTKEY;
@@ -1615,6 +2090,12 @@ begin
   A1(9, FCONTROL or FSHIFT, Ord('N'), IDM_NEWFORM);
   A1(10, 0, VK_F12, IDM_TOGGLE);
   A1(11, FCONTROL, VK_F7, IDM_PACK);
+  A1(12, 0, VK_F5, IDM_DBG_START);
+  A1(13, FSHIFT, VK_F5, IDM_DBG_STOP);
+  A1(14, 0, VK_F10, IDM_DBG_OVER);
+  A1(15, 0, VK_F11, IDM_DBG_IN);
+  A1(16, FSHIFT, VK_F11, IDM_DBG_OUT);
+  A1(17, FCONTROL, Ord('B'), IDM_DBG_BP);
   hAccel := CreateAcceleratorTable(a[0], Length(a));
 end;
 
@@ -1718,7 +2199,15 @@ begin
     IDM_BUILD, ID_BTN_BUILD: DoBuild(False);
     IDM_BUILDRUN, ID_BTN_RUN: DoBuild(True);
     IDM_RUN: RunCurrent;
-    IDM_STOP, ID_BTN_STOP: StopCapture;
+    IDM_STOP, ID_BTN_STOP:
+      if DbgActive then DebugStop else StopCapture;
+    IDM_DBG_START: DebugStartOrContinue;
+    IDM_DBG_OVER: DebugStep('-exec-next', '스텝 오버');
+    IDM_DBG_IN: DebugStep('-exec-step', '스텝 인');
+    IDM_DBG_OUT: DebugStep('-exec-finish', '스텝 아웃');
+    IDM_DBG_STOP: DebugStop;
+    IDM_DBG_BP: ToggleBreakpoint(0);
+    IDM_DBG_CLEARBP: ClearAllBreakpoints;
     IDM_NEXTERR: NextError;
     IDM_SETEXE:
       if (Cur >= 0) and (Docs[Cur].Prof >= 0) then
@@ -1790,7 +2279,8 @@ begin
       begin
         hMain := Wnd;
         CreateChildren;
-        SetMenu(Wnd, BuildMenu);
+        hMenuMain := BuildMenu;
+        SetMenu(Wnd, hMenuMain);
         DragAcceptFiles(Wnd, True);
         Exit;
       end;
@@ -1840,6 +2330,9 @@ begin
             SCN_SAVEPOINTLEFT: if (not Switching) and (not IsForm(Cur)) then SetModified(Cur, True);
             SCN_SAVEPOINTREACHED: if (not Switching) and (not IsForm(Cur)) then SetModified(Cur, False);
             SCN_CHARADDED: AutoIndent(hdr^.ch);
+            SCN_MARGINCLICK:
+              if hdr^.margin = 1 then
+                ToggleBreakpoint(Integer(Sci(hSci, SCI_LINEFROMPOSITION, hdr^.position)) + 1);
           end;
         end
         else
@@ -1858,6 +2351,33 @@ begin
     WM_BUILD_DONE:
       begin
         BuildDone(DWORD(WP));
+        Exit;
+      end;
+    WM_DEBUG_LINES:
+      begin
+        DrainDebugLines;
+        Exit;
+      end;
+    WM_DEBUG_DONE:
+      begin
+        DebugChannelDone(DWORD(WP));
+        Exit;
+      end;
+    WM_INITMENUPOPUP:
+      begin
+        if hMenuMain <> 0 then
+        begin
+          EnableMenuItem(hMenuMain, IDM_DBG_OVER,
+            MF_BYCOMMAND or (Ord(not (DbgActive and DbgStopped)) * MF_GRAYED));
+          EnableMenuItem(hMenuMain, IDM_DBG_IN,
+            MF_BYCOMMAND or (Ord(not (DbgActive and DbgStopped)) * MF_GRAYED));
+          EnableMenuItem(hMenuMain, IDM_DBG_OUT,
+            MF_BYCOMMAND or (Ord(not (DbgActive and DbgStopped)) * MF_GRAYED));
+          EnableMenuItem(hMenuMain, IDM_DBG_STOP,
+            MF_BYCOMMAND or (Ord(not DbgActive) * MF_GRAYED));
+          EnableMenuItem(hMenuMain, IDM_DBG_CLEARBP,
+            MF_BYCOMMAND or (Ord(Length(Breakpoints) = 0) * MF_GRAYED));
+        end;
         Exit;
       end;
     WM_SETCURSOR:
@@ -1923,6 +2443,7 @@ begin
       end;
     WM_CLOSE:
       begin
+        if DbgActive then DebugStop;
         if BuildBusy then StopCapture;
         if not CloseAllOk then Exit;
         SaveWindowState;

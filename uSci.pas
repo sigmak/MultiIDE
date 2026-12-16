@@ -58,8 +58,17 @@ const
   SCI_SETTARGETEND       = 2192;
   SCI_SEARCHINTARGET     = 2197;
   SCI_SETSEARCHFLAGS     = 2198;
+  SCI_MARKERDEFINE       = 2040;
+  SCI_MARKERSETFORE      = 2041;
+  SCI_MARKERSETBACK      = 2042;
+  SCI_MARKERADD          = 2043;
+  SCI_MARKERDELETE       = 2044;
+  SCI_MARKERDELETEALL    = 2045;
+  SCI_MARKERGET          = 2046;
   SCI_SETMARGINTYPEN     = 2240;
   SCI_SETMARGINWIDTHN    = 2242;
+  SCI_SETMARGINMASKN     = 2244;
+  SCI_SETMARGINSENSITIVEN = 2246;
   SCI_TEXTWIDTH          = 2276;
   SCI_GETDOCPOINTER      = 2357;
   SCI_SETDOCPOINTER      = 2358;
@@ -74,7 +83,11 @@ const
 
   STYLE_DEFAULT    = 32;
   STYLE_LINENUMBER = 33;
+  SC_MARGIN_SYMBOL = 0;
   SC_MARGIN_NUMBER = 1;
+  SC_MARK_CIRCLE   = 0;
+  SC_MARK_ARROW    = 2;
+  SC_MARK_BACKGROUND = 22;
   SC_EOL_CRLF = 0;
   SC_EOL_CR   = 1;
   SC_EOL_LF   = 2;
@@ -84,6 +97,7 @@ const
   SCN_SAVEPOINTREACHED = 2002;
   SCN_SAVEPOINTLEFT    = 2003;
   SCN_UPDATEUI         = 2007;
+  SCN_MARGINCLICK      = 2010;
 
 type
   { SCNotification 앞부분만 사용 (NMHDR 포함, C 레이아웃) }
@@ -95,6 +109,17 @@ type
     position: PtrInt;
     ch: LongInt;
     modifiers: LongInt;
+    modificationType: LongInt;
+    text: PAnsiChar;
+    len: PtrInt;
+    linesAdded: PtrInt;
+    msg: LongInt;
+    wParam: PtrUInt;
+    lParam: PtrInt;
+    line: PtrInt;
+    foldLevelNow: LongInt;
+    foldLevelPrev: LongInt;
+    margin: LongInt;
   end;
 
 function Sci(h: HWND; Msg: UINT; W: WPARAM = 0; L: LPARAM = 0): LRESULT;

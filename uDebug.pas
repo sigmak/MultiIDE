@@ -1,0 +1,569 @@
+unit uDebug;
+{ 디버거(gdb MI) 양방향 프로세스 채널과 MI 응답 파서.
+  stdin 파이프로 명령을 보내고 stdout 을 별도 스레드에서 줄 단위로 큐에 쌓는다.
+  파서는 순수 함수로 분리해 샘플 문자열로 점검할 수 있게 했다. }
+{$mode objfpc}{$H+}{$modeswitch unicodestrings}{$codepage utf8}
+
+interface
+
+uses
+  Windows, SysUtils;
+
+const
+  WM_DEBUG_LINES = WM_APP + 11;   { 새 디버거 출력 줄이 있음 }
+  WM_DEBUG_DONE  = WM_APP + 12;   { 디버거 프로세스 종료, wParam = 종료 코드 }
+
+type
+  TMiStopped = record
+    Reason: UnicodeString;        { breakpoint-hit, end-stepping-range, exited-normally 등 }
+    Func: UnicodeString;
+    FileName: UnicodeString;      { fullname 우선, 없으면 file }
+    Line: Integer;                { 1부터, 없으면 0 }
+    ExitCode: UnicodeString;
+  end;
+
+  TMiVar = record
+    Name, Value, TypeName: UnicodeString;
+  end;
+  TMiVars = array of TMiVar;
+
+  TMiFrame = record
+    Level: Integer;
+    Func: UnicodeString;
+    FileName: UnicodeString;
+    Line: Integer;
+  end;
+  TMiFrames = array of TMiFrame;
+
+var
+  DebugBusy: Boolean = False;     { 디버거 프로세스가 살아 있음 }
+
+{ 디버거 프로세스 시작. 실패하면 False 와 오류 설명을 돌려준다. }
+function StartDebugChannel(Wnd: HWND; const CmdLine, Dir: UnicodeString;
+  out Err: UnicodeString): Boolean;
+{ 명령 한 줄 전송 (끝에 개행 자동 추가) }
+function SendDebugLine(const Line: UnicodeString): Boolean;
+{ 디버거 프로세스 강제 종료 (정상 종료는 -gdb-exit 명령 사용) }
+procedure KillDebugChannel;
+function PopDebugLine(out S: UnicodeString): Boolean;
+
+{ ---- MI 파서 (순수 함수) ---- }
+function MiQuote(const S: UnicodeString): UnicodeString;
+function MiUnescape(const S: UnicodeString): UnicodeString;
+function MiField(const Line, Key: UnicodeString): UnicodeString;
+function MiParseStopped(const Line: UnicodeString; out St: TMiStopped): Boolean;
+function MiParseVariables(const Line: UnicodeString; out Vars: TMiVars): Boolean;
+function MiParseFrames(const Line: UnicodeString; out Frames: TMiFrames): Boolean;
+{ ^done,bkpt={number="3",...} 에서 중단점 번호 추출 (없으면 0) }
+function MiBreakpointNumber(const Line: UnicodeString): Integer;
+{ ~"..." @"..." &"..." 스트림 레코드 내용 추출. 스트림이 아니면 False }
+function MiStreamText(const Line: UnicodeString; out Kind: WideChar;
+  out Text: UnicodeString): Boolean;
+
+implementation
+
+uses
+  uUtil;
+
+var
+  CS: TRTLCriticalSection;
+  Q: array of UnicodeString;
+  QHead: Integer = 0;
+  QCount: Integer = 0;
+  GWnd: HWND;
+  GProc: THandle = 0;
+  GStdin: THandle = 0;            { 디버거 stdin 쓰기 쪽 }
+  GStdout: THandle = 0;           { 디버거 stdout 읽기 쪽 (스레드가 소유) }
+
+procedure Push(const S: UnicodeString);
+begin
+  EnterCriticalSection(CS);
+  try
+    if QCount >= Length(Q) then
+      SetLength(Q, Length(Q) + 256);
+    Q[QCount] := S;
+    Inc(QCount);
+  finally
+    LeaveCriticalSection(CS);
+  end;
+  if GWnd <> 0 then
+    PostMessageW(GWnd, WM_DEBUG_LINES, 0, 0);
+end;
+
+function PopDebugLine(out S: UnicodeString): Boolean;
+begin
+  Result := False;
+  S := '';
+  EnterCriticalSection(CS);
+  try
+    if QHead < QCount then
+    begin
+      S := Q[QHead];
+      Q[QHead] := '';
+      Inc(QHead);
+      if QHead >= QCount then
+      begin
+        QHead := 0;
+        QCount := 0;
+      end;
+      Result := True;
+    end;
+  finally
+    LeaveCriticalSection(CS);
+  end;
+end;
+
+procedure FlushLines(var Acc: RawByteString; Final: Boolean);
+var
+  p: Integer;
+  line: RawByteString;
+begin
+  repeat
+    p := Pos(#10, Acc);
+    if p = 0 then Break;
+    line := Copy(Acc, 1, p - 1);
+    Delete(Acc, 1, p);
+    if (Length(line) > 0) and (line[Length(line)] = #13) then
+      SetLength(line, Length(line) - 1);
+    Push(BytesToWide(line));
+  until False;
+  if Final and (Length(Acc) > 0) then
+  begin
+    Push(BytesToWide(Acc));
+    Acc := '';
+  end;
+end;
+
+function ReaderThread(P: Pointer): PtrInt;
+var
+  buf: array[0..4095] of Byte;
+  n, code: DWORD;
+  acc, piece: RawByteString;
+  hOut, hProc: THandle;
+begin
+  hOut := GStdout;
+  hProc := GProc;
+  acc := '';
+  while True do
+  begin
+    n := 0;
+    if not ReadFile(hOut, buf[0], SizeOf(buf), n, nil) then Break;
+    if n = 0 then Break;
+    SetString(piece, PAnsiChar(@buf[0]), n);
+    acc := acc + piece;
+    FlushLines(acc, False);
+  end;
+  FlushLines(acc, True);
+  code := 0;
+  if hProc <> 0 then
+  begin
+    WaitForSingleObject(hProc, INFINITE);
+    GetExitCodeProcess(hProc, code);
+  end;
+  EnterCriticalSection(CS);
+  if GStdin <> 0 then
+  begin
+    CloseHandle(GStdin);
+    GStdin := 0;
+  end;
+  if GProc <> 0 then
+  begin
+    CloseHandle(GProc);
+    GProc := 0;
+  end;
+  GStdout := 0;
+  DebugBusy := False;
+  LeaveCriticalSection(CS);
+  CloseHandle(hOut);
+  if GWnd <> 0 then
+    PostMessageW(GWnd, WM_DEBUG_DONE, WPARAM(code), 0);
+  Result := 0;
+end;
+
+function StartDebugChannel(Wnd: HWND; const CmdLine, Dir: UnicodeString;
+  out Err: UnicodeString): Boolean;
+var
+  sa: TSecurityAttributes;
+  hInR, hInW, hOutR, hOutW: THandle;
+  si: TStartupInfoW;
+  pi: TProcessInformation;
+  cl: UnicodeString;
+  tid: TThreadID;
+  h: TThreadID;
+begin
+  Result := False;
+  Err := '';
+  if DebugBusy then
+  begin
+    Err := '이미 디버거가 실행 중입니다.';
+    Exit;
+  end;
+  { 이전 큐 비우기 }
+  EnterCriticalSection(CS);
+  QHead := 0;
+  QCount := 0;
+  LeaveCriticalSection(CS);
+
+  sa.nLength := SizeOf(sa);
+  sa.bInheritHandle := True;
+  sa.lpSecurityDescriptor := nil;
+  if not CreatePipe(hInR, hInW, @sa, 0) then
+  begin
+    Err := 'stdin 파이프를 만들 수 없습니다.';
+    Exit;
+  end;
+  if not CreatePipe(hOutR, hOutW, @sa, 0) then
+  begin
+    CloseHandle(hInR);
+    CloseHandle(hInW);
+    Err := 'stdout 파이프를 만들 수 없습니다.';
+    Exit;
+  end;
+  SetHandleInformation(hInW, HANDLE_FLAG_INHERIT, 0);
+  SetHandleInformation(hOutR, HANDLE_FLAG_INHERIT, 0);
+
+  FillChar(si, SizeOf(si), 0);
+  si.cb := SizeOf(si);
+  si.dwFlags := STARTF_USESTDHANDLES or STARTF_USESHOWWINDOW;
+  si.wShowWindow := SW_HIDE;
+  si.hStdInput := hInR;
+  si.hStdOutput := hOutW;
+  si.hStdError := hOutW;
+  FillChar(pi, SizeOf(pi), 0);
+  cl := CmdLine;
+  UniqueString(cl);                     { CreateProcessW 는 버퍼를 수정할 수 있음 }
+  if not CreateProcessW(nil, PWideChar(cl), nil, nil, True, CREATE_NO_WINDOW, nil,
+    PWideChar(Dir), @si, @pi) then
+  begin
+    Err := '디버거를 시작할 수 없습니다 (오류 ' + IntToStr(GetLastError) + '): ' + CmdLine;
+    CloseHandle(hInR);
+    CloseHandle(hInW);
+    CloseHandle(hOutR);
+    CloseHandle(hOutW);
+    Exit;
+  end;
+  CloseHandle(hInR);
+  CloseHandle(hOutW);
+  CloseHandle(pi.hThread);
+
+  GWnd := Wnd;
+  EnterCriticalSection(CS);
+  GProc := pi.hProcess;
+  GStdin := hInW;
+  GStdout := hOutR;
+  DebugBusy := True;
+  LeaveCriticalSection(CS);
+
+  h := BeginThread(@ReaderThread, nil, tid);
+  if h = 0 then
+  begin
+    Err := '디버거 읽기 스레드를 시작할 수 없습니다.';
+    TerminateProcess(pi.hProcess, 1);
+    EnterCriticalSection(CS);
+    CloseHandle(GStdin);
+    CloseHandle(GStdout);
+    CloseHandle(GProc);
+    GStdin := 0;
+    GStdout := 0;
+    GProc := 0;
+    DebugBusy := False;
+    LeaveCriticalSection(CS);
+    Exit;
+  end;
+  CloseHandle(h);
+  Result := True;
+end;
+
+function SendDebugLine(const Line: UnicodeString): Boolean;
+var
+  raw: RawByteString;
+  n: DWORD;
+  h: THandle;
+begin
+  Result := False;
+  EnterCriticalSection(CS);
+  h := GStdin;
+  LeaveCriticalSection(CS);
+  if h = 0 then Exit;
+  raw := UTF8Encode(Line) + #10;
+  Result := WriteFile(h, raw[1], Length(raw), n, nil) and (n = DWORD(Length(raw)));
+end;
+
+procedure KillDebugChannel;
+var
+  h: THandle;
+begin
+  EnterCriticalSection(CS);
+  h := GProc;
+  LeaveCriticalSection(CS);
+  if h <> 0 then
+    TerminateProcess(h, 1);
+end;
+
+{ ---------------------------------------------------------------- MI 파서 }
+
+function MiQuote(const S: UnicodeString): UnicodeString;
+var
+  i: Integer;
+begin
+  Result := '"';
+  for i := 1 to Length(S) do
+    case S[i] of
+      '"': Result := Result + '\"';
+      '\': Result := Result + '\\';
+    else
+      Result := Result + S[i];
+    end;
+  Result := Result + '"';
+end;
+
+function MiUnescape(const S: UnicodeString): UnicodeString;
+var
+  i, v, k: Integer;
+begin
+  Result := '';
+  i := 1;
+  while i <= Length(S) do
+  begin
+    if (S[i] = '\') and (i < Length(S)) then
+    begin
+      Inc(i);
+      case S[i] of
+        'n': Result := Result + #10;
+        'r': Result := Result + #13;
+        't': Result := Result + #9;
+        'a': Result := Result + #7;
+        'b': Result := Result + #8;
+        'f': Result := Result + #12;
+        'v': Result := Result + #11;
+        '0'..'7':
+          begin
+            { 8진수 이스케이프 (최대 3자리) }
+            v := Ord(S[i]) - Ord('0');
+            k := 1;
+            while (k < 3) and (i < Length(S)) and (S[i + 1] >= '0') and (S[i + 1] <= '7') do
+            begin
+              Inc(i);
+              Inc(k);
+              v := v * 8 + (Ord(S[i]) - Ord('0'));
+            end;
+            Result := Result + WideChar(v and $FF);
+          end;
+      else
+        Result := Result + S[i];       { \" \\ 등 }
+      end;
+      Inc(i);
+    end
+    else
+    begin
+      Result := Result + S[i];
+      Inc(i);
+    end;
+  end;
+end;
+
+{ key="값" 형태에서 값 추출. 키 앞 문자가 식별자 문자가 아닌 경우만 인정한다.
+  (예: fullname 안에서 name 을 잘못 잡지 않게) }
+function MiField(const Line, Key: UnicodeString): UnicodeString;
+var
+  pat: UnicodeString;
+  i: Integer;
+  esc: Boolean;
+begin
+  Result := '';
+  pat := Key + '="';
+  i := 1;
+  while i + Length(pat) - 1 <= Length(Line) do
+  begin
+    if Copy(Line, i, Length(pat)) = pat then
+    begin
+      if (i = 1) or not (((Line[i - 1] >= 'a') and (Line[i - 1] <= 'z')) or
+        ((Line[i - 1] >= 'A') and (Line[i - 1] <= 'Z')) or
+        ((Line[i - 1] >= '0') and (Line[i - 1] <= '9')) or (Line[i - 1] = '_') or
+        (Line[i - 1] = '-')) then
+      begin
+        Inc(i, Length(pat));
+        esc := False;
+        while i <= Length(Line) do
+        begin
+          if esc then
+          begin
+            Result := Result + '\' + Line[i];
+            esc := False;
+          end
+          else if Line[i] = '\' then
+            esc := True
+          else if Line[i] = '"' then
+            Exit(MiUnescape(Result))
+          else
+            Result := Result + Line[i];
+          Inc(i);
+        end;
+        Exit(MiUnescape(Result));
+      end;
+    end;
+    Inc(i);
+  end;
+end;
+
+function MiParseStopped(const Line: UnicodeString; out St: TMiStopped): Boolean;
+begin
+  Result := Pos('*stopped', Line) > 0;
+  St.Reason := '';
+  St.Func := '';
+  St.FileName := '';
+  St.Line := 0;
+  St.ExitCode := '';
+  if not Result then Exit;
+  St.Reason := MiField(Line, 'reason');
+  St.Func := MiField(Line, 'func');
+  St.FileName := MiField(Line, 'fullname');
+  if St.FileName = '' then
+    St.FileName := MiField(Line, 'file');
+  St.Line := StrToIntDef(MiField(Line, 'line'), 0);
+  St.ExitCode := MiField(Line, 'exit-code');
+end;
+
+type
+  TStrArr = array of UnicodeString;
+
+{ ListKey=[{...},{...}] 또는 ListKey=[frame={...},...] 에서 객체 문자열들을 뽑는다 }
+function MiObjects(const Line, ListKey: UnicodeString): TStrArr;
+var
+  p, i, depth: Integer;
+  inStr, esc: Boolean;
+  start: Integer;
+begin
+  SetLength(Result, 0);
+  p := Pos(ListKey + '=[', Line);
+  if p = 0 then Exit;
+  i := p + Length(ListKey) + 2;         { '[' 다음 문자 }
+  depth := 0;
+  inStr := False;
+  esc := False;
+  start := 0;
+  while i <= Length(Line) do
+  begin
+    if inStr then
+    begin
+      if esc then esc := False
+      else if Line[i] = '\' then esc := True
+      else if Line[i] = '"' then inStr := False;
+    end
+    else
+      case Line[i] of
+        '"': inStr := True;
+        '{':
+          begin
+            if depth = 0 then start := i;
+            Inc(depth);
+          end;
+        '}':
+          begin
+            Dec(depth);
+            if (depth = 0) and (start > 0) then
+            begin
+              SetLength(Result, Length(Result) + 1);
+              Result[High(Result)] := Copy(Line, start, i - start + 1);
+              start := 0;
+            end;
+          end;
+        ']':
+          if depth = 0 then Exit;
+      end;
+    Inc(i);
+  end;
+end;
+
+function MiParseVariables(const Line: UnicodeString; out Vars: TMiVars): Boolean;
+var
+  objs: TStrArr;
+  i: Integer;
+begin
+  SetLength(Vars, 0);
+  objs := MiObjects(Line, 'variables');
+  Result := Length(objs) > 0;
+  SetLength(Vars, Length(objs));
+  for i := 0 to High(objs) do
+  begin
+    Vars[i].Name := MiField(objs[i], 'name');
+    Vars[i].Value := MiField(objs[i], 'value');
+    Vars[i].TypeName := MiField(objs[i], 'type');
+  end;
+end;
+
+function MiParseFrames(const Line: UnicodeString; out Frames: TMiFrames): Boolean;
+var
+  objs: TStrArr;
+  i: Integer;
+begin
+  SetLength(Frames, 0);
+  objs := MiObjects(Line, 'stack');
+  Result := Length(objs) > 0;
+  SetLength(Frames, Length(objs));
+  for i := 0 to High(objs) do
+  begin
+    Frames[i].Level := StrToIntDef(MiField(objs[i], 'level'), i);
+    Frames[i].Func := MiField(objs[i], 'func');
+    Frames[i].FileName := MiField(objs[i], 'fullname');
+    if Frames[i].FileName = '' then
+      Frames[i].FileName := MiField(objs[i], 'file');
+    Frames[i].Line := StrToIntDef(MiField(objs[i], 'line'), 0);
+  end;
+end;
+
+function MiBreakpointNumber(const Line: UnicodeString): Integer;
+var
+  p: Integer;
+  sub: UnicodeString;
+begin
+  Result := 0;
+  p := Pos('bkpt={', Line);
+  if p = 0 then Exit;
+  sub := Copy(Line, p, MaxInt);
+  Result := StrToIntDef(MiField(sub, 'number'), 0);
+end;
+
+function MiStreamText(const Line: UnicodeString; out Kind: WideChar;
+  out Text: UnicodeString): Boolean;
+var
+  i: Integer;
+  esc: Boolean;
+  raw: UnicodeString;
+begin
+  Result := False;
+  Kind := #0;
+  Text := '';
+  if Length(Line) < 3 then Exit;
+  if (Line[1] <> '~') and (Line[1] <> '@') and (Line[1] <> '&') then Exit;
+  if Line[2] <> '"' then Exit;
+  Kind := Line[1];
+  raw := '';
+  esc := False;
+  i := 3;
+  while i <= Length(Line) do
+  begin
+    if esc then
+    begin
+      raw := raw + '\' + Line[i];
+      esc := False;
+    end
+    else if Line[i] = '\' then
+      esc := True
+    else if Line[i] = '"' then
+      Break
+    else
+      raw := raw + Line[i];
+    Inc(i);
+  end;
+  Text := MiUnescape(raw);
+  Result := True;
+end;
+
+initialization
+  InitCriticalSection(CS);
+
+finalization
+  DoneCriticalSection(CS);
+
+end.
