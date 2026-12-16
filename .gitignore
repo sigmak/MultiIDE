@@ -1,0 +1,45 @@
+# MultiIDE build output
+obj/
+MultiIDE.exe
+*.ppu
+*.o
+*.a
+*.or
+*.compiled
+*.dbg
+link*.res
+ppas.bat
+
+# Local settings (compiler paths chosen on this PC)
+ide.ini
+
+# Scintilla / Lexilla DLLs are downloaded separately, not vendored
+Scintilla.dll
+Lexilla.dll
+SciLexer.dll
+
+# Output produced while trying the samples / packaging
+samples/*.exe
+samples/build/
+samples/dist/
+samples/__pycache__/
+*.class
+*.jar
+build/
+dist/
+__pycache__/
+*.spec
+
+# Editor / OS noise
+*.bak
+*.~pas
+*.dcu
+Thumbs.db
+Desktop.ini
+.DS_Store
+.vscode/
+.idea/
+
+# NOTE: app.res and templates/appstyles.res are tracked on purpose.
+# They are prebuilt from the neighbouring .rc/.manifest files so that
+# build.bat works without a resource compiler. Do not ignore *.res.

@@ -1,0 +1,2083 @@
+unit uMain;
+{ MultiIDE 메인 창: Scintilla 에디터 + 컴파일러 프로필 + 빌드/실행/오류 점프,
+  폼 디자이너 연결 (순수 Win32, LCL 없음) }
+{$mode objfpc}{$H+}{$modeswitch unicodestrings}{$codepage utf8}
+
+interface
+
+procedure RunIDE;
+
+implementation
+
+uses
+  Windows, SysUtils, CommCtrl, CommDlg, ShellAPI, RegExpr,
+  uSci, uUtil, uIni, uProfile, uBuild, uFormModel, uCodeGen, uDesigner, uSplash;
+
+const
+  CLS_MAIN = 'MultiIDEMainWnd';
+  CLEARTYPE_QUALITY = 5;
+
+  ID_COMBO = 201;  ID_TAB = 202;  ID_SCI = 203;  ID_OUT = 204;  ID_STATUS = 205;
+  ID_BTN_BUILD = 211;  ID_BTN_RUN = 212;  ID_BTN_STOP = 213;
+
+  IDM_NEW = 101;  IDM_OPEN = 102;  IDM_SAVE = 103;  IDM_SAVEAS = 104;
+  IDM_CLOSE = 105;  IDM_EXIT = 106;
+  IDM_UNDO = 121;  IDM_REDO = 122;  IDM_CUT = 123;  IDM_COPY = 124;
+  IDM_PASTE = 125;  IDM_SELALL = 126;
+  IDM_BUILD = 141;  IDM_BUILDRUN = 142;  IDM_RUN = 143;  IDM_STOP = 144;
+  IDM_NEXTERR = 145;
+  IDM_SETEXE = 161;  IDM_RELOAD = 162;
+  IDM_ABOUT = 181;
+  IDM_NEWFORM = 107;  IDM_TOGGLE = 163;  IDM_PACK = 146;
+  IDM_REGSVR = 164;  IDM_OCXINFO = 165;  IDM_NETTYPES = 166;
+
+  SS_CENTERIMAGE_ = $200;
+
+type
+  TDoc = record
+    Path: UnicodeString;       { 빈 문자열이면 제목 없음 }
+    Title: UnicodeString;
+    SciDoc: Pointer;
+    Prof: Integer;
+    CodePage: Integer;         { 65001 = UTF-8, 그 외 = ANSI }
+    Bom: Boolean;
+    Modified: Boolean;
+    CaretPos, TopLine: Integer;
+    Kind: Integer;             { 0 = 코드, 1 = 폼 디자이너(.mfm) }
+    Form: TFormModel;
+    CodePath: UnicodeString;   { 폼에 대응하는 소스 파일 }
+  end;
+
+  TOutLine = record
+    Text, Path: UnicodeString;
+    Sev: Integer;              { 0 일반, 1 참고, 2 경고, 3 오류 }
+    Line, Col: Integer;
+  end;
+
+var
+  hMain, hLabel, hCombo, hBtnBuild, hBtnRun, hBtnStop: HWND;
+  hTab, hSci, hOut, hStatus: HWND;
+  hSciDll, hLexDll: HMODULE;
+  hAccel: Windows.HACCEL;
+  UIFont, CodeFont: HFONT;
+  hIconBig, hIconSm: HICON;
+  Dpi: Integer = 96;
+  AppDir, SettingsPath: UnicodeString;
+  Settings: TIni;
+  CreateLexerFn: function(Name: PAnsiChar): Pointer; stdcall;
+  OrigPath: UnicodeString;
+
+  Docs: array of TDoc;
+  Cur: Integer = -1;
+  UntitledNo: Integer = 0;
+  Switching: Boolean = False;
+
+  OutLines: array of TOutLine;
+  OutH: Integer = 170;
+  Dragging: Boolean = False;
+
+  ReErr: TRegExpr;
+  BuildProf: Integer = -1;
+  UtilMode: Boolean = False;
+  BuildTarget: UnicodeString;
+  BuildDir: UnicodeString;
+  BuildErrs, BuildWarns: Integer;
+  PendingRun: Boolean = False;
+  PackMode: Boolean = False;
+  PackOutPath: UnicodeString;
+  BuildStartTick: QWord;
+
+function S(X: Integer): Integer;
+begin
+  Result := MulDiv(X, Dpi, 96);
+end;
+
+function RGBc(R, G, B: Byte): LongInt;
+begin
+  Result := R or (G shl 8) or (B shl 16);
+end;
+
+procedure Msg(const Text: UnicodeString; Flags: UINT = MB_OK or MB_ICONINFORMATION);
+begin
+  MessageBoxW(hMain, PWideChar(Text), 'MultiIDE', Flags);
+end;
+
+function SendStr(h: HWND; M: UINT; W: WPARAM; const A: AnsiString): LRESULT;
+begin
+  Result := SendMessageW(h, M, W, LPARAM(PAnsiChar(A)));
+end;
+
+{ ---------------------------------------------------------------- 설정 }
+
+function IsForm(Idx: Integer): Boolean;
+begin
+  Result := (Idx >= 0) and (Idx <= High(Docs)) and (Docs[Idx].Kind = 1);
+end;
+
+procedure DoLayout; forward;
+function OpenForm(const Path: UnicodeString): Integer; forward;
+
+procedure LoadSettings;
+var
+  raw: RawByteString;
+begin
+  Settings := TIni.Create;
+  if ReadFileBytes(SettingsPath, raw) then
+    Settings.LoadFromBytes(raw);
+end;
+
+procedure SaveSettings;
+begin
+  WriteFileBytes(SettingsPath, Settings.SaveToBytes);
+end;
+
+{ ---------------------------------------------------------------- 편집기 스타일 }
+
+function KindColor(Kind: Integer): LongInt;
+begin
+  case Kind of
+    KIND_COMMENT:  Result := RGBc(0, 128, 0);
+    KIND_NUMBER:   Result := RGBc(200, 80, 0);
+    KIND_KEYWORD:  Result := RGBc(0, 0, 200);
+    KIND_KEYWORD2: Result := RGBc(128, 0, 160);
+    KIND_STRING:   Result := RGBc(163, 21, 21);
+    KIND_PREPROC:  Result := RGBc(0, 128, 128);
+    KIND_OPERATOR: Result := RGBc(60, 60, 60);
+  else
+    Result := 0;
+  end;
+end;
+
+procedure ApplyStyles(ProfIdx: Integer);
+var
+  i: Integer;
+  w: LRESULT;
+begin
+  SendStr(hSci, SCI_STYLESETFONT, STYLE_DEFAULT, 'Consolas');
+  Sci(hSci, SCI_STYLESETSIZE, STYLE_DEFAULT, 10);
+  Sci(hSci, SCI_STYLESETFORE, STYLE_DEFAULT, RGBc(0, 0, 0));
+  Sci(hSci, SCI_STYLESETBACK, STYLE_DEFAULT, RGBc(255, 255, 255));
+  Sci(hSci, SCI_STYLECLEARALL);
+  Sci(hSci, SCI_STYLESETFORE, STYLE_LINENUMBER, RGBc(120, 120, 120));
+  Sci(hSci, SCI_STYLESETBACK, STYLE_LINENUMBER, RGBc(240, 240, 240));
+  Sci(hSci, SCI_SETCARETLINEVISIBLE, 1);
+  Sci(hSci, SCI_SETCARETLINEBACK, RGBc(255, 250, 225));
+  if (ProfIdx >= 0) and (ProfIdx <= High(Profiles)) then
+  begin
+    for i := 0 to High(Profiles[ProfIdx].Styles) do
+      with Profiles[ProfIdx].Styles[i] do
+      begin
+        Sci(hSci, SCI_STYLESETFORE, Style, KindColor(Kind));
+        if Kind = KIND_COMMENT then Sci(hSci, SCI_STYLESETITALIC, Style, 1);
+        if (Kind = KIND_KEYWORD) then Sci(hSci, SCI_STYLESETBOLD, Style, 1);
+      end;
+    Sci(hSci, SCI_SETTABWIDTH, Profiles[ProfIdx].TabWidth);
+    Sci(hSci, SCI_SETINDENT, Profiles[ProfIdx].TabWidth);
+    if Profiles[ProfIdx].UseTabs then Sci(hSci, SCI_SETUSETABS, 1)
+    else Sci(hSci, SCI_SETUSETABS, 0);
+  end;
+  Sci(hSci, SCI_SETMARGINTYPEN, 0, SC_MARGIN_NUMBER);
+  w := SendStr(hSci, SCI_TEXTWIDTH, STYLE_LINENUMBER, '_99999');
+  Sci(hSci, SCI_SETMARGINWIDTHN, 0, w);
+end;
+
+{ 현재 문서에 렉서와 키워드를 적용 (렉서는 문서 단위) }
+procedure ApplyLexer(ProfIdx: Integer);
+var
+  lx: Pointer;
+  i: Integer;
+begin
+  if (ProfIdx < 0) or (ProfIdx > High(Profiles)) then Exit;
+  with Profiles[ProfIdx] do
+  begin
+    if Lexer = '' then
+    begin
+      Sci(hSci, SCI_SETILEXER, 0, 0);
+      Exit;
+    end;
+    lx := nil;
+    if Assigned(CreateLexerFn) then
+      lx := CreateLexerFn(PAnsiChar(Lexer));
+    if lx <> nil then
+      Sci(hSci, SCI_SETILEXER, 0, LPARAM(lx))
+    else
+      SendStr(hSci, SCI_SETLEXERLANGUAGE, 0, Lexer);
+    for i := 0 to 3 do
+      if Keywords[i] <> '' then
+        SendStr(hSci, SCI_SETKEYWORDS, i, Keywords[i]);
+  end;
+  Sci(hSci, SCI_COLOURISE, 0, -1);
+end;
+
+{ ---------------------------------------------------------------- 상태/제목 }
+
+function TabCaption(Idx: Integer): UnicodeString;
+begin
+  Result := Docs[Idx].Title;
+  if Docs[Idx].Modified then Result := Result + ' *';
+end;
+
+procedure UpdateTab(Idx: Integer);
+var
+  it: TTCITEMW;
+  cap: UnicodeString;
+begin
+  cap := TabCaption(Idx);
+  FillChar(it, SizeOf(it), 0);
+  it.mask := TCIF_TEXT;
+  it.pszText := PWideChar(cap);
+  SendMessageW(hTab, TCM_SETITEMW, Idx, LPARAM(@it));
+end;
+
+procedure UpdateCaption;
+var
+  t: UnicodeString;
+begin
+  t := 'MultiIDE';
+  if (Cur >= 0) and (Cur <= High(Docs)) then
+  begin
+    if Docs[Cur].Path <> '' then t := Docs[Cur].Path + ' - MultiIDE'
+    else t := Docs[Cur].Title + ' - MultiIDE';
+  end;
+  SetWindowTextW(hMain, PWideChar(t));
+end;
+
+procedure SetStatus(Part: Integer; const T: UnicodeString);
+begin
+  SendMessageW(hStatus, SB_SETTEXTW, Part, LPARAM(PWideChar(T)));
+end;
+
+procedure UpdateStatus;
+var
+  pos, ln, col: LRESULT;
+begin
+  if Cur < 0 then Exit;
+  if Docs[Cur].Kind = 1 then
+  begin
+    SetStatus(0, '  폼 디자이너 - 컴포넌트 ' + IntToStr(Docs[Cur].Form.Count) + '개');
+    SetStatus(1, 'MFM');
+    if (Docs[Cur].Prof >= 0) and (Docs[Cur].Prof <= High(Profiles)) then
+      SetStatus(2, Profiles[Docs[Cur].Prof].Name)
+    else
+      SetStatus(2, '');
+    Exit;
+  end;
+  pos := Sci(hSci, SCI_GETCURRENTPOS);
+  ln := Sci(hSci, SCI_LINEFROMPOSITION, pos) + 1;
+  col := Sci(hSci, SCI_GETCOLUMN, pos) + 1;
+  SetStatus(0, '  줄 ' + IntToStr(ln) + ', 열 ' + IntToStr(col));
+  if Docs[Cur].CodePage = SC_CP_UTF8 then SetStatus(1, 'UTF-8')
+  else SetStatus(1, 'ANSI (' + IntToStr(Docs[Cur].CodePage) + ')');
+  if (Docs[Cur].Prof >= 0) and (Docs[Cur].Prof <= High(Profiles)) then
+    SetStatus(2, Profiles[Docs[Cur].Prof].Name)
+  else
+    SetStatus(2, '');
+end;
+
+procedure SetModified(Idx: Integer; V: Boolean);
+begin
+  if (Idx < 0) or (Idx > High(Docs)) then Exit;
+  if Docs[Idx].Modified = V then Exit;
+  Docs[Idx].Modified := V;
+  UpdateTab(Idx);
+end;
+
+{ ---------------------------------------------------------------- 문서 관리 }
+
+function FindDoc(const Path: UnicodeString): Integer;
+var
+  i: Integer;
+begin
+  for i := 0 to High(Docs) do
+    if (Docs[i].Path <> '') and (UnicodeCompareText(Docs[i].Path, Path) = 0) then
+      Exit(i);
+  Result := -1;
+end;
+
+function ComboProfile: Integer;
+begin
+  Result := Integer(SendMessageW(hCombo, CB_GETCURSEL, 0, 0));
+  if Result < 0 then Result := 0;
+end;
+
+procedure SaveViewState;
+begin
+  if (Cur >= 0) and (Cur <= High(Docs)) and (Docs[Cur].Kind = 0) then
+  begin
+    Docs[Cur].CaretPos := Sci(hSci, SCI_GETCURRENTPOS);
+    Docs[Cur].TopLine := Sci(hSci, SCI_GETFIRSTVISIBLELINE);
+  end;
+end;
+
+procedure ActivateDoc(Idx: Integer);
+begin
+  if (Idx < 0) or (Idx > High(Docs)) then Exit;
+  Switching := True;
+  try
+    SaveViewState;
+    Cur := Idx;
+    if Docs[Idx].Kind = 1 then
+    begin
+      ShowWindow(hSci, SW_HIDE);
+      SetDesignModel(Docs[Idx].Form);
+      ShowDesigner(True);
+    end
+    else
+    begin
+      ShowDesigner(False);
+      ShowWindow(hSci, SW_SHOW);
+      Sci(hSci, SCI_SETDOCPOINTER, 0, LPARAM(Docs[Idx].SciDoc));
+      Sci(hSci, SCI_SETCODEPAGE, Docs[Idx].CodePage);
+      ApplyStyles(Docs[Idx].Prof);
+      Sci(hSci, SCI_SETSEL, Docs[Idx].CaretPos, Docs[Idx].CaretPos);
+      Sci(hSci, SCI_SETFIRSTVISIBLELINE, Docs[Idx].TopLine);
+    end;
+    SendMessageW(hTab, TCM_SETCURSEL, Idx, 0);
+    if Docs[Idx].Prof >= 0 then
+      SendMessageW(hCombo, CB_SETCURSEL, Docs[Idx].Prof, 0);
+  finally
+    Switching := False;
+  end;
+  DoLayout;
+  UpdateCaption;
+  UpdateStatus;
+  if Docs[Idx].Kind = 1 then DesignerFocus else SetFocus(hSci);
+end;
+
+function AddDoc(const Path: UnicodeString; ProfIdx: Integer; AKind: Integer = 0): Integer;
+var
+  it: TTCITEMW;
+  cap: UnicodeString;
+begin
+  SetLength(Docs, Length(Docs) + 1);
+  Result := High(Docs);
+  FillChar(Docs[Result], SizeOf(TDoc), 0);
+  Docs[Result].Path := Path;
+  if Path <> '' then
+    Docs[Result].Title := NameOf(Path)
+  else
+  begin
+    Inc(UntitledNo);
+    Docs[Result].Title := '제목없음' + IntToStr(UntitledNo);
+  end;
+  Docs[Result].Prof := ProfIdx;
+  Docs[Result].CodePage := SC_CP_UTF8;
+  Docs[Result].Kind := AKind;
+  if AKind = 0 then
+    Docs[Result].SciDoc := Pointer(Sci(hSci, SCI_CREATEDOCUMENT, 0, 0));
+  cap := Docs[Result].Title;
+  FillChar(it, SizeOf(it), 0);
+  it.mask := TCIF_TEXT;
+  it.pszText := PWideChar(cap);
+  SendMessageW(hTab, TCM_INSERTITEMW, Result, LPARAM(@it));
+end;
+
+procedure NewFile;
+var
+  idx: Integer;
+begin
+  idx := AddDoc('', ComboProfile);
+  ActivateDoc(idx);
+  Sci(hSci, SCI_SETEOLMODE, SC_EOL_CRLF);
+  ApplyLexer(Docs[idx].Prof);
+  Sci(hSci, SCI_SETSAVEPOINT);
+end;
+
+procedure DetectEol(const Raw: RawByteString);
+var
+  p: Integer;
+begin
+  p := Pos(#10, Raw);
+  if p > 1 then
+  begin
+    if Raw[p - 1] = #13 then Sci(hSci, SCI_SETEOLMODE, SC_EOL_CRLF)
+    else Sci(hSci, SCI_SETEOLMODE, SC_EOL_LF);
+  end
+  else if p = 1 then
+    Sci(hSci, SCI_SETEOLMODE, SC_EOL_LF)
+  else if Pos(#13, Raw) > 0 then
+    Sci(hSci, SCI_SETEOLMODE, SC_EOL_CR)
+  else
+    Sci(hSci, SCI_SETEOLMODE, SC_EOL_CRLF);
+end;
+
+function OpenFile(const APath: UnicodeString): Integer;
+var
+  path: UnicodeString;
+  raw: RawByteString;
+  prof, idx: Integer;
+  bom: Boolean;
+begin
+  path := FullPath(APath);
+  idx := FindDoc(path);
+  if idx >= 0 then
+  begin
+    ActivateDoc(idx);
+    Exit(idx);
+  end;
+  if ExtOf(path) = 'mfm' then Exit(OpenForm(path));
+  if not ReadFileBytes(path, raw) then
+  begin
+    Msg('파일을 열 수 없습니다:' + #13#10 + path, MB_OK or MB_ICONWARNING);
+    Exit(-1);
+  end;
+  bom := (Length(raw) >= 3) and (raw[1] = #$EF) and (raw[2] = #$BB) and (raw[3] = #$BF);
+  if bom then Delete(raw, 1, 3);
+  prof := ProfileForExt(ExtOf(path));
+  if prof < 0 then prof := ComboProfile;
+  { 빈 "제목없음" 문서 하나만 있으면 재사용하지 않고 그냥 추가 }
+  idx := AddDoc(path, prof);
+  Docs[idx].Bom := bom;
+  if IsValidUtf8(raw) then Docs[idx].CodePage := SC_CP_UTF8
+  else Docs[idx].CodePage := Integer(GetACP);
+  ActivateDoc(idx);
+  Switching := True;
+  try
+    SendStr(hSci, SCI_SETTEXT, 0, raw);
+    DetectEol(raw);
+    Sci(hSci, SCI_EMPTYUNDOBUFFER);
+    Sci(hSci, SCI_SETSAVEPOINT);
+    ApplyLexer(prof);
+    Sci(hSci, SCI_GOTOPOS, 0);
+  finally
+    Switching := False;
+  end;
+  Docs[idx].Modified := False;
+  UpdateTab(idx);
+  UpdateStatus;
+  Result := idx;
+end;
+
+function PickFile(Save: Boolean; const Filter, DefExt, InitName: UnicodeString;
+  out Path: UnicodeString): Boolean;
+var
+  ofn: OPENFILENAMEW;
+  buf: array[0..1023] of WideChar;
+  i: Integer;
+begin
+  FillChar(buf, SizeOf(buf), 0);
+  for i := 1 to Length(InitName) do
+    if i < High(buf) then buf[i - 1] := InitName[i];
+  FillChar(ofn, SizeOf(ofn), 0);
+  ofn.lStructSize := SizeOf(ofn);
+  ofn.hwndOwner := hMain;
+  ofn.lpstrFilter := PWideChar(Filter);
+  ofn.nFilterIndex := 1;
+  ofn.lpstrFile := @buf[0];
+  ofn.nMaxFile := Length(buf);
+  ofn.lpstrDefExt := PWideChar(DefExt);
+  if Save then
+    ofn.Flags := OFN_OVERWRITEPROMPT or OFN_PATHMUSTEXIST or OFN_HIDEREADONLY
+  else
+    ofn.Flags := OFN_FILEMUSTEXIST or OFN_PATHMUSTEXIST or OFN_HIDEREADONLY;
+  if Save then Result := GetSaveFileNameW(@ofn)
+  else Result := GetOpenFileNameW(@ofn);
+  if Result then Path := UnicodeString(PWideChar(@buf[0]));
+end;
+
+function OpenFilter: UnicodeString;
+begin
+  Result := '지원하는 소스 파일' + #0 + AllExtsFilter + ';*.mfm' + #0 + '모든 파일 (*.*)' + #0 + '*.*' + #0 + #0;
+end;
+
+procedure DoOpenDialog;
+var
+  p: UnicodeString;
+begin
+  if PickFile(False, OpenFilter, '', '', p) then
+    OpenFile(p);
+end;
+
+{ ---------------------------------------------------------------- 폼 디자이너 문서 }
+
+function BytesToWideCP(const B: RawByteString; CP: Integer): UnicodeString;
+var
+  n: Integer;
+begin
+  Result := '';
+  if Length(B) = 0 then Exit;
+  if CP = SC_CP_UTF8 then Exit(UTF8Decode(B));
+  n := MultiByteToWideChar(CP, 0, PAnsiChar(B), Length(B), nil, 0);
+  if n <= 0 then Exit;
+  SetLength(Result, n);
+  MultiByteToWideChar(CP, 0, PAnsiChar(B), Length(B), PWideChar(Result), n);
+end;
+
+function WideToBytesCP(const W: UnicodeString; CP: Integer): RawByteString;
+var
+  n: Integer;
+begin
+  Result := '';
+  if Length(W) = 0 then Exit;
+  if CP = SC_CP_UTF8 then Exit(UTF8Encode(W));
+  n := WideCharToMultiByte(CP, 0, PWideChar(W), Length(W), nil, 0, nil, nil);
+  if n <= 0 then Exit;
+  SetLength(Result, n);
+  WideCharToMultiByte(CP, 0, PWideChar(W), Length(W), PAnsiChar(Result), n, nil, nil);
+end;
+
+function CodePathFor(Idx: Integer): UnicodeString;
+var
+  prof: Integer;
+  ext: UnicodeString;
+begin
+  Result := '';
+  if Docs[Idx].Path = '' then Exit;
+  prof := Docs[Idx].Prof;
+  ext := 'txt';
+  if (prof >= 0) and (prof <= High(Profiles)) then
+  begin
+    ext := Copy(Profiles[prof].Exts, 2, MaxInt);
+    if Pos(';', ext) > 0 then ext := Copy(ext, 1, Pos(';', ext) - 1);
+    if Profiles[prof].CodeExt <> '' then ext := Profiles[prof].CodeExt;
+  end;
+  Result := DirOf(Docs[Idx].Path) + '\' + BaseOf(Docs[Idx].Path) + '.' + ext;
+end;
+
+{ 폼 모델 -> 소스 파일 동기화 (열려 있으면 편집기 내용을, 아니면 디스크 파일을 갱신) }
+function SyncCode(Idx: Integer): Boolean;
+var
+  f: TFormModel;
+  cp, text, nt, err: UnicodeString;
+  ci, prev, top0, cpg: Integer;
+  pos0, len, got: LRESULT;
+  raw, buf: RawByteString;
+  bom: Boolean;
+begin
+  Result := False;
+  f := Docs[Idx].Form;
+  cp := CodePathFor(Idx);
+  if cp = '' then Exit;
+  Docs[Idx].CodePath := cp;
+  if f.Backend = GEN_FPC then
+    CopyFileW(PWideChar(AppDir + 'templates\appstyles.res'), PWideChar(DirOf(cp) + '\appstyles.res'), True);
+  prev := Cur;
+  ci := FindDoc(cp);
+  if ci >= 0 then
+  begin
+    ActivateDoc(ci);
+    len := Sci(hSci, SCI_GETLENGTH);
+    SetLength(buf, len + 1);
+    got := Sci(hSci, SCI_GETTEXT, len + 1, LPARAM(PAnsiChar(buf)));
+    SetLength(buf, got);
+    text := BytesToWideCP(buf, Docs[ci].CodePage);
+    if not MergeSource(text, f, nt, err) then
+    begin
+      Msg(err + #13#10 + cp, MB_OK or MB_ICONWARNING);
+      ActivateDoc(prev);
+      Exit;
+    end;
+    if nt <> text then
+    begin
+      pos0 := Sci(hSci, SCI_GETCURRENTPOS);
+      top0 := Sci(hSci, SCI_GETFIRSTVISIBLELINE);
+      SendStr(hSci, SCI_SETTEXT, 0, WideToBytesCP(nt, Docs[ci].CodePage));
+      len := Sci(hSci, SCI_GETLENGTH);
+      if pos0 > len then pos0 := len;
+      Sci(hSci, SCI_GOTOPOS, pos0);
+      Sci(hSci, SCI_SETFIRSTVISIBLELINE, top0);
+    end;
+    ActivateDoc(prev);
+    Exit(True);
+  end;
+  if FileExists(cp) then
+  begin
+    if not ReadFileBytes(cp, raw) then
+    begin
+      Msg('소스 파일을 읽을 수 없습니다:' + #13#10 + cp, MB_OK or MB_ICONWARNING);
+      Exit;
+    end;
+    bom := (Length(raw) >= 3) and (raw[1] = #$EF) and (raw[2] = #$BB) and (raw[3] = #$BF);
+    if bom then Delete(raw, 1, 3);
+    if IsValidUtf8(raw) then cpg := SC_CP_UTF8 else cpg := Integer(GetACP);
+    text := BytesToWideCP(raw, cpg);
+    if not MergeSource(text, f, nt, err) then
+    begin
+      Msg(err + #13#10 + cp, MB_OK or MB_ICONWARNING);
+      Exit;
+    end;
+    if nt <> text then
+    begin
+      raw := WideToBytesCP(nt, cpg);
+      if bom and (cpg = SC_CP_UTF8) then raw := #$EF#$BB#$BF + raw;
+      if not WriteFileBytes(cp, raw) then
+      begin
+        Msg('소스 파일을 저장할 수 없습니다:' + #13#10 + cp, MB_OK or MB_ICONWARNING);
+        Exit;
+      end;
+    end;
+    Exit(True);
+  end;
+  { 새 소스 파일 생성 후 편집기 탭으로 열어 둔다 }
+  if not WriteFileBytes(cp, UTF8Encode(NewSourceText(f))) then
+  begin
+    Msg('소스 파일을 만들 수 없습니다:' + #13#10 + cp, MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  OpenFile(cp);
+  ActivateDoc(Idx);
+  Result := True;
+end;
+
+function SaveFormDoc(Idx: Integer; AsNew: Boolean): Boolean;
+var
+  f: TFormModel;
+  p, base: UnicodeString;
+begin
+  Result := False;
+  f := Docs[Idx].Form;
+  if (Docs[Idx].Prof >= 0) and (Docs[Idx].Prof <= High(Profiles)) then
+    f.Backend := Profiles[Docs[Idx].Prof].CodeGen;
+  if (Docs[Idx].Path = '') or AsNew then
+  begin
+    if not PickFile(True, 'MultiIDE 폼 (*.mfm)' + #0 + '*.mfm' + #0 + #0, 'mfm', f.Name + '.mfm', p) then Exit;
+    base := BaseOf(p);
+    if IsValidIdent(base) and (f.IndexOfName(base) < 0) then f.Name := base;
+    Docs[Idx].Path := p;
+    Docs[Idx].Title := NameOf(p);
+  end;
+  if not WriteFileBytes(Docs[Idx].Path, f.SaveToBytes) then
+  begin
+    Msg('저장할 수 없습니다:' + #13#10 + Docs[Idx].Path, MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  Docs[Idx].Modified := False;
+  UpdateTab(Idx);
+  UpdateCaption;
+  Result := SyncCode(Idx);
+end;
+
+function OpenForm(const Path: UnicodeString): Integer;
+var
+  raw: RawByteString;
+  f: TFormModel;
+  i, prof, idx: Integer;
+begin
+  Result := -1;
+  if not ReadFileBytes(Path, raw) then
+  begin
+    Msg('파일을 열 수 없습니다:' + #13#10 + Path, MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  f := TFormModel.Create;
+  f.LoadFromBytes(raw);
+  prof := -1;
+  for i := 0 to High(Profiles) do
+    if (Profiles[i].CodeGen <> '') and (Profiles[i].CodeGen = f.Backend) then
+    begin
+      prof := i;
+      Break;
+    end;
+  if prof < 0 then
+  begin
+    Msg('이 폼의 코드 생성기(' + f.Backend + ')를 쓰는 컴파일러 프로필이 없습니다.', MB_OK or MB_ICONWARNING);
+    f.Free;
+    Exit;
+  end;
+  idx := AddDoc(Path, prof, 1);
+  Docs[idx].Form := f;
+  Docs[idx].CodePath := CodePathFor(idx);
+  ActivateDoc(idx);
+  Result := idx;
+end;
+
+function SaveDoc(Idx: Integer; AsNew: Boolean): Boolean;
+var
+  p, ext, flt: UnicodeString;
+  n, got: LRESULT;
+  buf: RawByteString;
+  prof: Integer;
+begin
+  Result := False;
+  if (Idx < 0) or (Idx > High(Docs)) then Exit;
+  if Docs[Idx].Kind = 1 then Exit(SaveFormDoc(Idx, AsNew));
+  if (Docs[Idx].Path = '') or AsNew then
+  begin
+    prof := Docs[Idx].Prof;
+    ext := '';
+    flt := '';
+    if (prof >= 0) and (prof <= High(Profiles)) then
+    begin
+      ext := Copy(Profiles[prof].Exts, 2, MaxInt);
+      if Pos(';', ext) > 0 then ext := Copy(ext, 1, Pos(';', ext) - 1);
+      flt := Profiles[prof].Name + ' (*.' + ext + ')' + #0 + '*.' + ext + #0;
+    end;
+    flt := flt + '모든 파일 (*.*)' + #0 + '*.*' + #0 + #0;
+    if not PickFile(True, flt, ext, Docs[Idx].Path, p) then Exit;
+    if Idx <> Cur then ActivateDoc(Idx);
+    Docs[Idx].Path := p;
+    Docs[Idx].Title := NameOf(p);
+  end;
+  if Idx <> Cur then ActivateDoc(Idx);
+  n := Sci(hSci, SCI_GETLENGTH);
+  SetLength(buf, n + 1);
+  got := Sci(hSci, SCI_GETTEXT, n + 1, LPARAM(PAnsiChar(buf)));
+  SetLength(buf, got);
+  if (Docs[Idx].CodePage = SC_CP_UTF8) and Docs[Idx].Bom then
+    buf := #$EF#$BB#$BF + buf;
+  if not WriteFileBytes(Docs[Idx].Path, buf) then
+  begin
+    Msg('저장할 수 없습니다:' + #13#10 + Docs[Idx].Path, MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  Sci(hSci, SCI_SETSAVEPOINT);
+  Docs[Idx].Modified := False;
+  UpdateTab(Idx);
+  UpdateCaption;
+  Result := True;
+end;
+
+function ConfirmClose(Idx: Integer): Boolean;
+var
+  r: Integer;
+begin
+  Result := True;
+  if not Docs[Idx].Modified then Exit;
+  ActivateDoc(Idx);
+  r := MessageBoxW(hMain, PWideChar('"' + Docs[Idx].Title + '" 파일이 변경되었습니다. 저장할까요?'),
+    'MultiIDE', MB_YESNOCANCEL or MB_ICONQUESTION);
+  case r of
+    IDYES: Result := SaveDoc(Idx, False);
+    IDNO: Result := True;
+  else
+    Result := False;
+  end;
+end;
+
+procedure CloseDoc(Idx: Integer);
+var
+  i, nxt: Integer;
+  d: Pointer;
+begin
+  if (Idx < 0) or (Idx > High(Docs)) then Exit;
+  if not ConfirmClose(Idx) then Exit;
+  d := Docs[Idx].SciDoc;
+  if Docs[Idx].Kind = 1 then
+  begin
+    SetDesignModel(nil);
+    Docs[Idx].Form.Free;
+    Docs[Idx].Form := nil;
+  end;
+  SendMessageW(hTab, TCM_DELETEITEM, Idx, 0);
+  for i := Idx to High(Docs) - 1 do
+    Docs[i] := Docs[i + 1];
+  SetLength(Docs, Length(Docs) - 1);
+  if Length(Docs) = 0 then
+  begin
+    Cur := -1;
+    NewFile;
+  end
+  else
+  begin
+    nxt := Idx;
+    if nxt > High(Docs) then nxt := High(Docs);
+    Cur := -1;                         { 이전 문서 상태를 저장하지 않도록 }
+    ActivateDoc(nxt);
+  end;
+  if d <> nil then Sci(hSci, SCI_RELEASEDOCUMENT, 0, LPARAM(d));
+end;
+
+function SaveAllModified: Boolean;
+var
+  i: Integer;
+begin
+  Result := True;
+  for i := 0 to High(Docs) do
+    if Docs[i].Modified then
+      if not SaveDoc(i, False) then Exit(False);
+end;
+
+
+procedure NewForm;
+var
+  prof, idx: Integer;
+  f: TFormModel;
+begin
+  prof := ComboProfile;
+  if (prof < 0) or (prof > High(Profiles)) or not CodeGenKnown(Profiles[prof].CodeGen) then
+  begin
+    Msg('현재 선택한 컴파일러는 아직 폼 디자이너를 지원하지 않습니다.' + #13#10 +
+      '폼 디자이너 지원: FPC, Python, FreeBASIC, BCC(C), gfortran, Java, C#, VB.NET  (프로필의 CodeGen 항목)', MB_OK or MB_ICONINFORMATION);
+    Exit;
+  end;
+  idx := AddDoc('', prof, 1);
+  f := TFormModel.Create;
+  f.Backend := Profiles[prof].CodeGen;
+  f.Name := 'Form' + IntToStr(UntitledNo);
+  f.Caption := f.Name;
+  f.ResetUndo;
+  Docs[idx].Form := f;
+  Docs[idx].Title := f.Name + '.mfm';
+  UpdateTab(idx);
+  ActivateDoc(idx);
+end;
+
+{ 현재 열린 소스에서 핸들러 정의를 찾아 본문으로 이동 }
+procedure GotoHandler(const Backend, Handler: UnicodeString);
+var
+  tok, key: RawByteString;
+  len, p, startPos, ln, lines: LRESULT;
+begin
+  len := Sci(hSci, SCI_GETLENGTH);
+  startPos := 0;
+  tok := 'MIDE:HEAD:END';
+  Sci(hSci, SCI_SETSEARCHFLAGS, 0);
+  Sci(hSci, SCI_SETTARGETSTART, 0);
+  Sci(hSci, SCI_SETTARGETEND, len);
+  p := SendStr(hSci, SCI_SEARCHINTARGET, Length(tok), tok);
+  if p >= 0 then startPos := p;
+  key := UTF8Encode(HandlerDefKey(Backend, Handler));
+  Sci(hSci, SCI_SETTARGETSTART, startPos);
+  Sci(hSci, SCI_SETTARGETEND, len);
+  p := SendStr(hSci, SCI_SEARCHINTARGET, Length(key), key);
+  if p < 0 then Exit;
+  ln := Sci(hSci, SCI_LINEFROMPOSITION, p);
+  lines := Sci(hSci, SCI_GETLINECOUNT);
+  ln := ln + HandlerBodyOffset(Backend);
+  if ln >= lines then ln := lines - 1;
+  Sci(hSci, SCI_GOTOLINE, ln);
+  if ln > 8 then Sci(hSci, SCI_SETFIRSTVISIBLELINE, ln - 8)
+  else Sci(hSci, SCI_SETFIRSTVISIBLELINE, 0);
+  SetFocus(hSci);
+end;
+
+procedure DesignChangedImpl;
+begin
+  if IsForm(Cur) then
+  begin
+    SetModified(Cur, True);
+    UpdateStatus;
+  end;
+end;
+
+procedure DesignDblClickImpl(Idx: Integer);
+var
+  f: TFormModel;
+  h, be: UnicodeString;
+  ci: Integer;
+begin
+  if not IsForm(Cur) then Exit;
+  f := Docs[Cur].Form;
+  if (Idx < 0) or (Idx > f.Count - 1) then Exit;
+  if f.Comps[Idx].Handler = '' then
+  begin
+    f.Comps[Idx].Handler := f.Comps[Idx].Name + KindEventSuffix(f.Comps[Idx].Kind);
+    f.Commit;
+    SetModified(Cur, True);
+    DesignerRefresh;
+  end;
+  h := f.Comps[Idx].Handler;
+  be := f.Backend;
+  if not SaveDoc(Cur, False) then Exit;
+  ci := FindDoc(Docs[Cur].CodePath);
+  if ci < 0 then ci := OpenFile(Docs[Cur].CodePath);
+  if ci < 0 then Exit;
+  ActivateDoc(ci);
+  GotoHandler(be, h);
+end;
+
+{ F12: 폼 <-> 소스 전환 }
+procedure ToggleFormCode;
+var
+  i, ci: Integer;
+  mfm: UnicodeString;
+begin
+  if Cur < 0 then Exit;
+  if Docs[Cur].Kind = 1 then
+  begin
+    if (Docs[Cur].CodePath = '') or
+      ((FindDoc(Docs[Cur].CodePath) < 0) and not FileExists(Docs[Cur].CodePath)) then
+      if not SaveDoc(Cur, False) then Exit;          { 소스가 아직 없으면 저장하면서 생성 }
+    ci := FindDoc(Docs[Cur].CodePath);
+    if ci < 0 then ci := OpenFile(Docs[Cur].CodePath);
+    if ci >= 0 then ActivateDoc(ci);
+  end
+  else
+  begin
+    for i := 0 to High(Docs) do
+      if (Docs[i].Kind = 1) and (UnicodeCompareText(Docs[i].CodePath, Docs[Cur].Path) = 0) then
+      begin
+        ActivateDoc(i);
+        Exit;
+      end;
+    mfm := DirOf(Docs[Cur].Path) + '\' + BaseOf(Docs[Cur].Path) + '.mfm';
+    if (Docs[Cur].Path <> '') and FileExists(mfm) then OpenFile(mfm);
+  end;
+end;
+
+{ ---------------------------------------------------------------- 출력창 }
+
+function LineSeverity(const T: UnicodeString): Integer;
+var
+  l: UnicodeString;
+begin
+  Result := 0;
+  if T = '' then Exit;
+  if (T[1] >= '0') and (T[1] <= '9') then Exit;   { 요약 줄은 색 없이 }
+  l := LowerCase(T);
+  if (Pos('error', l) > 0) or (Pos('fatal', l) > 0) then Result := 3
+  else if Pos('warning', l) > 0 then Result := 2
+  else if (Pos('note', l) > 0) or (Pos('hint', l) > 0) then Result := 1;
+end;
+
+procedure ScrollOutToEnd;
+var
+  cnt, vis: Integer;
+  rc: TRect;
+begin
+  cnt := Integer(SendMessageW(hOut, LB_GETCOUNT, 0, 0));
+  GetClientRect(hOut, rc);
+  vis := (rc.Bottom - rc.Top) div S(18);
+  if cnt > vis then SendMessageW(hOut, LB_SETTOPINDEX, cnt - vis, 0);
+end;
+
+procedure AddOut(const T: UnicodeString; Sev: Integer; const Path: UnicodeString = '';
+  Line: Integer = 0; Col: Integer = 0);
+var
+  n: Integer;
+begin
+  n := Length(OutLines);
+  SetLength(OutLines, n + 1);
+  OutLines[n].Text := T;
+  OutLines[n].Sev := Sev;
+  OutLines[n].Path := Path;
+  OutLines[n].Line := Line;
+  OutLines[n].Col := Col;
+  SendMessageW(hOut, LB_ADDSTRING, 0, LPARAM(n));
+end;
+
+procedure ClearOut;
+begin
+  SetLength(OutLines, 0);
+  SendMessageW(hOut, LB_RESETCONTENT, 0, 0);
+end;
+
+function ReMatch(Group: Integer): UnicodeString;
+begin
+  if Group <= 0 then Exit('');
+  Result := UnicodeString(ReErr.Match[Group]);
+end;
+
+procedure AddBuildLine(const T: UnicodeString);
+var
+  sev, ln, col: Integer;
+  f: UnicodeString;
+begin
+  sev := LineSeverity(T);
+  f := '';
+  ln := 0;
+  col := 0;
+  if (ReErr <> nil) and (BuildProf >= 0) then
+  try
+    if ReErr.Exec(RegExprString(T)) then
+    begin
+      f := ReMatch(Profiles[BuildProf].GFile);
+      ln := StrToIntDef(ReMatch(Profiles[BuildProf].GLine), 0);
+      col := StrToIntDef(ReMatch(Profiles[BuildProf].GCol), 0);
+      if f <> '' then
+      begin
+        if not ((Length(f) > 1) and (f[2] = ':')) and not ((Length(f) > 1) and (f[1] = '\')) then
+          f := BuildDir + '\' + f;
+        f := FullPath(f);
+      end;
+      if sev = 0 then sev := 1;
+    end;
+  except
+    ln := 0;
+  end;
+  if (ln > 0) then
+  begin
+    if sev = 3 then Inc(BuildErrs)
+    else if sev = 2 then Inc(BuildWarns);
+  end
+  else if sev = 3 then
+    Inc(BuildErrs)
+  else if sev = 2 then
+    Inc(BuildWarns);
+  AddOut(T, sev, f, ln, col);
+end;
+
+procedure DrainBuildLines;
+var
+  t: UnicodeString;
+begin
+  while PopLine(t) do
+    AddBuildLine(t);
+  ScrollOutToEnd;
+end;
+
+procedure JumpTo(const O: TOutLine);
+var
+  idx, l0, ps, pe, vis: Integer;
+begin
+  if (O.Path = '') or (O.Line <= 0) then Exit;
+  idx := FindDoc(O.Path);
+  if idx < 0 then idx := OpenFile(O.Path);
+  if idx < 0 then Exit;
+  if idx <> Cur then ActivateDoc(idx);
+  l0 := O.Line - 1;
+  Sci(hSci, SCI_GOTOLINE, l0);
+  ps := Sci(hSci, SCI_POSITIONFROMLINE, l0);
+  pe := Sci(hSci, SCI_GETLINEENDPOSITION, l0);
+  Sci(hSci, SCI_SETSEL, ps, pe);
+  vis := 20;
+  if l0 > vis div 2 then Sci(hSci, SCI_SETFIRSTVISIBLELINE, l0 - vis div 2)
+  else Sci(hSci, SCI_SETFIRSTVISIBLELINE, 0);
+  SetFocus(hSci);
+end;
+
+procedure NextError;
+var
+  cur_, i: Integer;
+begin
+  cur_ := Integer(SendMessageW(hOut, LB_GETCURSEL, 0, 0));
+  for i := cur_ + 1 to High(OutLines) do
+    if (OutLines[i].Line > 0) and (OutLines[i].Sev >= 2) then
+    begin
+      SendMessageW(hOut, LB_SETCURSEL, i, 0);
+      JumpTo(OutLines[i]);
+      Exit;
+    end;
+  Msg('더 이상 오류/경고 위치가 없습니다.');
+end;
+
+procedure DrawOutItem(dis: PDrawItemStruct);
+var
+  idx: Integer;
+  br: HBRUSH;
+  sel: Boolean;
+  clr: COLORREF;
+  rc: TRect;
+  oldF: HGDIOBJ;
+  t: UnicodeString;
+begin
+  if dis^.itemID = UINT(-1) then Exit;
+  idx := Integer(dis^.itemData);
+  if (idx < 0) or (idx > High(OutLines)) then Exit;
+  sel := (dis^.itemState and ODS_SELECTED) <> 0;
+  if sel then br := CreateSolidBrush(GetSysColor(COLOR_HIGHLIGHT))
+  else br := CreateSolidBrush(RGBc(255, 255, 255));
+  FillRect(dis^.hDC, dis^.rcItem, br);
+  DeleteObject(br);
+  if sel then clr := GetSysColor(COLOR_HIGHLIGHTTEXT)
+  else
+    case OutLines[idx].Sev of
+      3: clr := RGBc(200, 0, 0);
+      2: clr := RGBc(190, 110, 0);
+      1: clr := RGBc(110, 110, 110);
+    else
+      clr := RGBc(0, 0, 0);
+    end;
+  SetTextColor(dis^.hDC, clr);
+  SetBkMode(dis^.hDC, TRANSPARENT);
+  oldF := SelectObject(dis^.hDC, CodeFont);
+  rc := dis^.rcItem;
+  rc.Left := rc.Left + S(4);
+  t := OutLines[idx].Text;
+  DrawTextW(dis^.hDC, PWideChar(t), Length(t), rc,
+    DT_SINGLELINE or DT_NOPREFIX or DT_VCENTER or DT_EXPANDTABS or DT_NOCLIP);
+  SelectObject(dis^.hDC, oldF);
+end;
+
+{ ---------------------------------------------------------------- 빌드 / 실행 }
+
+function SavedExe(const P: TProfile): UnicodeString;
+begin
+  Result := Settings.Get('Paths', P.Id, '');
+end;
+
+procedure SetPathFor(const P: TProfile);
+begin
+  if P.ExePath <> '' then
+    SetEnvironmentVariableW('PATH', PWideChar(DirOf(P.ExePath) + ';' + OrigPath));
+end;
+
+function BrowseExe(ProfIdx: Integer): Boolean;
+var
+  p: UnicodeString;
+  flt: UnicodeString;
+begin
+  Result := False;
+  flt := '실행 파일 (*.exe)' + #0 + '*.exe' + #0 + '모든 파일 (*.*)' + #0 + '*.*' + #0 + #0;
+  if not PickFile(False, flt, 'exe', Profiles[ProfIdx].ExeName, p) then Exit;
+  Settings.SetValue('Paths', Profiles[ProfIdx].Id, p);
+  SaveSettings;
+  Result := ResolveExe(Profiles[ProfIdx], p);
+end;
+
+function EnsureExe(ProfIdx: Integer): Boolean;
+begin
+  if ResolveExe(Profiles[ProfIdx], SavedExe(Profiles[ProfIdx])) then Exit(True);
+  if MessageBoxW(hMain, PWideChar(Profiles[ProfIdx].Name + ' 컴파일러를 찾지 못했습니다.' + #13#10 +
+    '실행 파일(' + Profiles[ProfIdx].ExeName + ') 위치를 지정할까요?'), 'MultiIDE',
+    MB_YESNO or MB_ICONQUESTION) <> IDYES then Exit(False);
+  Result := BrowseExe(ProfIdx);
+end;
+
+function ResolveTarget(out Path: UnicodeString; out Prof: Integer): Boolean;
+begin
+  Result := False;
+  Path := '';
+  Prof := -1;
+  if Cur < 0 then Exit;
+  if Docs[Cur].Kind = 1 then
+  begin
+    if not SaveDoc(Cur, False) then Exit;
+    Path := Docs[Cur].CodePath;
+  end
+  else
+  begin
+    if Docs[Cur].Path = '' then
+      if not SaveDoc(Cur, False) then Exit;
+    Path := Docs[Cur].Path;
+  end;
+  Prof := Docs[Cur].Prof;
+  Result := Path <> '';
+end;
+
+procedure DoRun(const Path: UnicodeString; p: Integer);
+var
+  cmd, cl, outp, tpl, fl: UnicodeString;
+  pause, hasFl, gui, guiRun: Boolean;
+  autoFl: UnicodeString;
+begin
+  if (p < 0) or (p > High(Profiles)) or (Path = '') then Exit;
+  ReadDirectives(Path, hasFl, fl, gui, autoFl);
+  guiRun := gui and (Profiles[p].RunGui <> '');
+  if guiRun then tpl := Profiles[p].RunGui else tpl := Profiles[p].RunCmd;
+  if tpl = '' then
+  begin
+    Msg('이 프로필에는 실행 명령이 없습니다.');
+    Exit;
+  end;
+  if Pos('{exe', LowerCase(tpl)) > 0 then
+    if not EnsureExe(p) then Exit;                // 실행 명령이 컴파일러 경로를 쓰는 경우만
+  SetPathFor(Profiles[p]);
+  cmd := ExpandCmd(tpl, Profiles[p], Path);
+  outp := OutExePath(Path);
+  if (Pos('{out}', LowerCase(tpl)) > 0) and not FileExists(outp) then
+  begin
+    AddOut('실행 파일이 없습니다: ' + outp + '  (먼저 빌드하세요)', 3);
+    Exit;
+  end;
+  if guiRun then
+    pause := False
+  else
+    case Profiles[p].Pause of
+      0: pause := False;
+      1: pause := True;
+    else
+      pause := (Pos('{out}', LowerCase(tpl)) = 0) or IsConsoleExe(outp);
+    end;
+  if pause then cl := 'cmd.exe /c "' + cmd + ' & pause"'
+  else cl := cmd;
+  AddOut('> ' + cmd, 0);
+  if not LaunchProgram(cl, DirOf(Path), True) then
+    AddOut('실행하지 못했습니다 (오류 ' + IntToStr(GetLastError) + ')', 3);
+end;
+
+procedure RunCurrent;
+var
+  path: UnicodeString;
+  p: Integer;
+begin
+  if ResolveTarget(path, p) then DoRun(path, p);
+end;
+
+procedure DoBuild(RunAfter: Boolean);
+var
+  p: Integer;
+  cmd, path, fl, autoFl: UnicodeString;
+  hasFl, gui: Boolean;
+begin
+  if BuildBusy then
+  begin
+    Msg('이미 빌드가 진행 중입니다.');
+    Exit;
+  end;
+  if not ResolveTarget(path, p) then Exit;
+  if (p < 0) or (p > High(Profiles)) then
+  begin
+    Msg('컴파일러 프로필이 없습니다. profiles 폴더를 확인하세요.');
+    Exit;
+  end;
+  if not SaveAllModified then Exit;
+  if Profiles[p].BuildCmd = '' then
+  begin
+    if RunAfter then DoRun(path, p);
+    Exit;
+  end;
+  if not EnsureExe(p) then Exit;
+  SetPathFor(Profiles[p]);
+  BuildProf := p;
+  BuildTarget := path;
+  BuildDir := DirOf(path);
+  BuildErrs := 0;
+  BuildWarns := 0;
+  PendingRun := RunAfter;
+  ReadDirectives(path, hasFl, fl, gui, autoFl);
+  if not hasFl then fl := Profiles[p].Flags;
+  if autoFl <> '' then fl := Trim(fl + ' ' + autoFl);
+  cmd := ExpandCmd(Profiles[p].BuildCmd, Profiles[p], path, fl);
+  ClearOut;
+  AddOut('> ' + cmd, 0);
+  if ReErr = nil then ReErr := TRegExpr.Create;
+  try
+    ReErr.Expression := RegExprString(Profiles[p].ErrRe);
+    if Profiles[p].ErrRe <> '' then ReErr.Compile;
+  except
+    AddOut('(오류 정규식이 잘못되었습니다: ' + Profiles[p].Id + '.ini)', 1);
+    FreeAndNil(ReErr);
+  end;
+  if Profiles[p].ErrRe = '' then FreeAndNil(ReErr);
+  BuildStartTick := GetTickCount64;
+  StartCapture(hMain, cmd, BuildDir);
+end;
+
+procedure DoPack;
+var
+  p: Integer;
+  path, cmd, tpl, fl, note, autoFl: UnicodeString;
+  hasFl, gui: Boolean;
+begin
+  if BuildBusy then
+  begin
+    Msg('이미 빌드가 진행 중입니다.');
+    Exit;
+  end;
+  if not ResolveTarget(path, p) then Exit;
+  if (p < 0) or (p > High(Profiles)) then Exit;
+  if Profiles[p].Pack = '' then
+  begin
+    Msg(Profiles[p].Name + ' 는(은) 빌드(F7) 결과가 이미 실행 파일(exe)이라 따로 만들 필요가 없습니다.');
+    Exit;
+  end;
+  if not SaveAllModified then Exit;
+  if (Profiles[p].PackNote <> '') and (Settings.Get('Pack', Profiles[p].Id, '') <> '1') then
+  begin
+    note := StringReplace(Profiles[p].PackNote, '\n', #13#10, [rfReplaceAll]);
+    if MessageBoxW(hMain, PWideChar(note), 'MultiIDE', MB_OKCANCEL or MB_ICONINFORMATION) <> IDOK then Exit;
+    Settings.SetValue('Pack', Profiles[p].Id, '1');
+    SaveSettings;
+  end;
+  if not EnsureExe(p) then Exit;
+  SetPathFor(Profiles[p]);
+  ReadDirectives(path, hasFl, fl, gui, autoFl);
+  tpl := Profiles[p].Pack;
+  if gui then tpl := StringReplace(tpl, '{guiflag}', Profiles[p].PackGui, [rfReplaceAll, rfIgnoreCase])
+  else tpl := StringReplace(tpl, '{guiflag}', Profiles[p].PackConsole, [rfReplaceAll, rfIgnoreCase]);
+  BuildProf := p;
+  BuildTarget := path;
+  BuildDir := DirOf(path);
+  BuildErrs := 0;
+  BuildWarns := 0;
+  PendingRun := False;
+  PackMode := True;
+  PackOutPath := ExpandCmd(Profiles[p].PackOut, Profiles[p], path);
+  cmd := ExpandCmd(tpl, Profiles[p], path, fl);
+  ClearOut;
+  AddOut('> ' + cmd, 0);
+  if ReErr = nil then ReErr := TRegExpr.Create;
+  try
+    ReErr.Expression := RegExprString(Profiles[p].ErrRe);
+    if Profiles[p].ErrRe <> '' then ReErr.Compile;
+  except
+    FreeAndNil(ReErr);
+  end;
+  if Profiles[p].ErrRe = '' then FreeAndNil(ReErr);
+  BuildStartTick := GetTickCount64;
+  StartCapture(hMain, cmd, BuildDir);
+end;
+
+procedure BuildDone(ExitCode: DWORD);
+var
+  secs: UnicodeString;
+  sz: Int64;
+  wasPack: Boolean;
+begin
+  DrainBuildLines;
+  if UtilMode then
+  begin
+    UtilMode := False;
+    ScrollOutToEnd;
+    Exit;
+  end;
+  wasPack := PackMode;
+  PackMode := False;
+  secs := FormatFloat('0.0', (GetTickCount64 - BuildStartTick) / 1000);
+  if (ExitCode = 0) and wasPack then
+  begin
+    sz := FileSizeOf(PackOutPath);
+    if sz >= 0 then
+    begin
+      AddOut('exe 생성됨 (' + secs + '초): ' + PackOutPath + '  (' + FormatFloat('0.0', sz / 1048576) + ' MB)', 0);
+      if (BuildProf >= 0) and (Profiles[BuildProf].PackDone <> '') then
+        AddOut(StringReplace(Profiles[BuildProf].PackDone, '\n', ' ', [rfReplaceAll]), 1);
+    end
+    else
+      AddOut('경고: 예상한 위치에 exe 가 없습니다: ' + PackOutPath, 2);
+    ScrollOutToEnd;
+  end
+  else if ExitCode = 0 then
+  begin
+    AddOut('빌드 성공 (' + secs + '초, 경고 ' + IntToStr(BuildWarns) + ')', 0);
+    ScrollOutToEnd;
+    if PendingRun then DoRun(BuildTarget, BuildProf);
+  end
+  else
+  begin
+    if wasPack then
+      AddOut('exe 만들기 실패 (종료 코드 ' + IntToStr(Integer(ExitCode)) + ', ' + secs + '초)', 3)
+    else
+      AddOut('빌드 실패 (종료 코드 ' + IntToStr(Integer(ExitCode)) + ', 오류 ' + IntToStr(BuildErrs) +
+        ', ' + secs + '초)', 3);
+    ScrollOutToEnd;
+  end;
+  PendingRun := False;
+end;
+
+{ ---------------------------------------------------------------- 정보 창 / DLL·OCX 도구 }
+
+function BuildInfoText: UnicodeString;
+var
+  i: Integer;
+  t, line, buf2: UnicodeString;
+  buf: array[0..1023] of WideChar;
+begin
+  t := APP_NAME + ' ' + APP_VERSION + '   (빌드 ' + BuildDateStr + ')' + #10;
+  t := t + '개발 도구: ' + CompilerStr + #10 + #10;
+  t := t + '[에디터]' + #10;
+  if hSciDll <> 0 then
+  begin
+    GetModuleFileNameW(hSciDll, @buf[0], Length(buf));
+    t := t + '  Scintilla: ' + UnicodeString(PWideChar(@buf[0])) + #10;
+  end;
+  if hLexDll <> 0 then
+  begin
+    GetModuleFileNameW(hLexDll, @buf[0], Length(buf));
+    t := t + '  Lexilla  : ' + UnicodeString(PWideChar(@buf[0])) + #10;
+  end
+  else if Assigned(CreateLexerFn) then
+    t := t + '  Lexilla  : (Scintilla DLL 에 내장)' + #10
+  else
+    t := t + '  Lexilla  : 없음 (구문 강조가 제한될 수 있습니다)' + #10;
+  t := t + #10 + '[컴파일러 프로필]  ' + IntToStr(Length(Profiles)) + '개   (● 찾음  ○ 찾지 못함)' + #10;
+  for i := 0 to High(Profiles) do
+  begin
+    if Profiles[i].ExePath <> '' then line := '  ● ' else line := '  ○ ';
+    line := line + Profiles[i].Name;
+    if Profiles[i].CodeGen <> '' then line := line + '   [폼]';
+    t := t + line + #10;
+    if Profiles[i].ExePath <> '' then
+      t := t + '       ' + Profiles[i].ExePath + #10
+    else
+      t := t + '       (찾지 못함 - 도구 > 컴파일러 경로 지정)' + #10;
+  end;
+  t := t + #10 + '[폼 디자이너]' + #10 +
+    '  컴포넌트 ' + IntToStr(Ord(High(TCompKind)) + 1) + '종 (언어별 지원 범위는 README 참고)' + #10 +
+    '  DLL/OCX/.NET 컨트롤은 Custom 컴포넌트로 추가합니다.' + #10;
+  t := t + #10 + '[설정 파일]' + #10 + '  ' + SettingsPath + #10;
+  buf2 := AppDir + 'profiles';
+  t := t + '  ' + buf2 + #10;
+  Result := t;
+end;
+
+{ 출력창에 결과를 보여 주는 보조 프로그램 실행 (PowerShell 등) }
+procedure RunUtility(const Title, CmdLine: UnicodeString);
+begin
+  if BuildBusy then
+  begin
+    Msg('이미 작업이 진행 중입니다.');
+    Exit;
+  end;
+  BuildProf := -1;
+  PendingRun := False;
+  UtilMode := True;
+  BuildErrs := 0;
+  BuildWarns := 0;
+  ClearOut;
+  AddOut('> ' + Title, 0);
+  BuildStartTick := GetTickCount64;
+  StartCapture(hMain, CmdLine, AppDir);
+end;
+
+function PsQuote(const S: UnicodeString): UnicodeString;
+begin
+  Result := '''' + StringReplace(S, '''', '''''', [rfReplaceAll]) + '''';
+end;
+
+function PsCommand(const Script: UnicodeString): UnicodeString;
+begin
+  Result := 'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "' + Script + '"';
+end;
+
+function PickBinary(const Title: UnicodeString; out P: UnicodeString): Boolean;
+var
+  flt: UnicodeString;
+begin
+  flt := Title + ' (*.dll;*.ocx;*.exe)' + #0 + '*.dll;*.ocx;*.exe' + #0 + '모든 파일 (*.*)' + #0 + '*.*' + #0 + #0;
+  Result := PickFile(False, flt, '', '', P);
+end;
+
+{ OCX/DLL 등록 (regsvr32, 관리자 권한 요청) }
+procedure DoRegsvr;
+var
+  p: UnicodeString;
+begin
+  if not PickBinary('등록할 OCX/DLL', p) then Exit;
+  ShellExecuteW(hMain, 'runas', 'regsvr32.exe', PWideChar('"' + p + '"'), nil, SW_SHOWNORMAL);
+  AddOut('regsvr32 실행: ' + p + '  (관리자 권한 확인 창에서 허용해야 등록됩니다)', 0);
+  AddOut('등록 후 [도구 > OCX/DLL 컨트롤 정보 조회]로 CLSID/ProgID 를 확인하세요.', 1);
+end;
+
+{ 등록된 COM 컨트롤의 CLSID / ProgID 조회 }
+procedure DoOcxInfo;
+var
+  p, script: UnicodeString;
+begin
+  if not PickBinary('조회할 OCX/DLL', p) then Exit;
+  script := '$n=' + PsQuote(NameOf(p)) + '; foreach($root in ''HKLM:\SOFTWARE\Classes\CLSID'',''HKLM:\SOFTWARE\Classes\WOW6432Node\CLSID'')' +
+    '{ if(Test-Path $root){ Get-ChildItem $root | ForEach-Object { $k=$_; $q=$k.OpenSubKey(''InprocServer32''); ' +
+    'if($q){ $v=[string]$q.GetValue(''''); if($v -like (''*''+$n)){ $prog=''''; $pk=$k.OpenSubKey(''ProgID''); ' +
+    'if($pk){ $prog=[string]$pk.GetValue('''') }; (''{0}  ProgID={1}  Name={2}  Path={3}'' -f $k.PSChildName,$prog,[string]$k.GetValue(''''),$v) } } } } }; ' +
+    '''(조회 끝: 결과가 없으면 아직 등록되지 않은 OCX 입니다)''';
+  RunUtility('OCX/DLL 컨트롤 정보 조회: ' + p, PsCommand(script));
+end;
+
+{ .NET 어셈블리에서 System.Windows.Forms.Control 파생 형식 찾기 }
+procedure DoNetTypes;
+var
+  p, script: UnicodeString;
+begin
+  if not PickBinary('.NET 어셈블리', p) then Exit;
+  script := 'Add-Type -AssemblyName System.Windows.Forms; $a=[Reflection.Assembly]::LoadFrom(' + PsQuote(p) + '); ' +
+    'try { $t=$a.GetTypes() } catch [Reflection.ReflectionTypeLoadException] { $t=$_.Exception.Types | Where-Object { $_ } }; ' +
+    '$t | Where-Object { $_.IsPublic -and -not $_.IsAbstract -and $_.IsSubclassOf([System.Windows.Forms.Control]) } | ' +
+    'ForEach-Object { $_.FullName }; ''(끝: 위 이름을 Custom 컴포넌트의 Class 에, 어셈블리 경로를 Library 에 입력하세요)''';
+  RunUtility('.NET 컨트롤 형식 찾기: ' + p, PsCommand(script));
+end;
+
+{ ---------------------------------------------------------------- 레이아웃 }
+
+procedure DoLayout;
+var
+  rc, sr: TRect;
+  W, H, toolH, tabH, splitH, statH, avail, sciTop, sciH, outTop: Integer;
+  parts: array[0..2] of Integer;
+  x: Integer;
+begin
+  if hStatus = 0 then Exit;
+  GetClientRect(hMain, rc);
+  W := rc.Right;
+  H := rc.Bottom;
+  SendMessageW(hStatus, WM_SIZE, 0, 0);
+  GetWindowRect(hStatus, sr);
+  statH := sr.Bottom - sr.Top;
+  parts[0] := W - S(330);
+  if parts[0] < S(100) then parts[0] := S(100);
+  parts[1] := W - S(200);
+  if parts[1] < parts[0] + S(60) then parts[1] := parts[0] + S(60);
+  parts[2] := -1;
+  SendMessageW(hStatus, SB_SETPARTS, 3, LPARAM(@parts[0]));
+
+  toolH := S(34);
+  tabH := S(26);
+  splitH := S(5);
+  avail := H - toolH - tabH - statH;
+  if OutH > avail - S(80) then OutH := avail - S(80);
+  if OutH < S(40) then OutH := S(40);
+
+  x := S(8);
+  MoveWindow(hLabel, x, S(6), S(70), S(22), True);
+  MoveWindow(hCombo, x + S(72), S(4), S(210), S(260), True);
+  MoveWindow(hBtnBuild, x + S(296), S(4), S(96), S(26), True);
+  MoveWindow(hBtnRun, x + S(398), S(4), S(110), S(26), True);
+  MoveWindow(hBtnStop, x + S(514), S(4), S(60), S(26), True);
+
+  MoveWindow(hTab, 0, toolH, W, tabH, True);
+  sciTop := toolH + tabH;
+  sciH := avail - OutH - splitH;
+  if sciH < S(40) then sciH := S(40);
+  MoveWindow(hSci, 0, sciTop, W, sciH, True);
+  LayoutDesigner(0, sciTop, W, sciH);
+  outTop := sciTop + sciH + splitH;
+  MoveWindow(hOut, 0, outTop, W, OutH, True);
+end;
+
+function SplitterRect: TRect;
+var
+  rc, sr: TRect;
+  statH: Integer;
+begin
+  GetClientRect(hMain, rc);
+  GetWindowRect(hStatus, sr);
+  statH := sr.Bottom - sr.Top;
+  Result.Left := 0;
+  Result.Right := rc.Right;
+  Result.Bottom := rc.Bottom - statH - OutH;
+  Result.Top := Result.Bottom - S(5);
+end;
+
+{ ---------------------------------------------------------------- 자동 들여쓰기 }
+
+procedure AutoIndent(Ch: Integer);
+var
+  eol, ln, ind: LRESULT;
+begin
+  eol := Sci(hSci, SCI_GETEOLMODE);
+  if not (((eol <> SC_EOL_CR) and (Ch = 10)) or ((eol = SC_EOL_CR) and (Ch = 13))) then Exit;
+  ln := Sci(hSci, SCI_LINEFROMPOSITION, Sci(hSci, SCI_GETCURRENTPOS));
+  if ln < 1 then Exit;
+  ind := Sci(hSci, SCI_GETLINEINDENTATION, ln - 1);
+  if ind > 0 then
+  begin
+    Sci(hSci, SCI_SETLINEINDENTATION, ln, ind);
+    Sci(hSci, SCI_GOTOPOS, Sci(hSci, SCI_GETLINEINDENTPOSITION, ln));
+  end;
+end;
+
+{ ---------------------------------------------------------------- 메뉴 }
+
+procedure AddItem(M: HMENU; Id: Integer; const T: UnicodeString);
+begin
+  AppendMenuW(M, MF_STRING, Id, PWideChar(T));
+end;
+
+function BuildMenu: HMENU;
+var
+  mb, m: HMENU;
+begin
+  mb := CreateMenu;
+  m := CreatePopupMenu;
+  AddItem(m, IDM_NEW, '새 파일(&N)' + #9 + 'Ctrl+N');
+  AddItem(m, IDM_NEWFORM, '새 폼(&F)' + #9 + 'Ctrl+Shift+N');
+  AddItem(m, IDM_TOGGLE, '폼/소스 전환(&D)' + #9 + 'F12');
+  AddItem(m, IDM_OPEN, '열기(&O)...' + #9 + 'Ctrl+O');
+  AddItem(m, IDM_SAVE, '저장(&S)' + #9 + 'Ctrl+S');
+  AddItem(m, IDM_SAVEAS, '다른 이름으로 저장(&A)...');
+  AddItem(m, IDM_CLOSE, '탭 닫기(&C)' + #9 + 'Ctrl+W');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
+  AddItem(m, IDM_EXIT, '끝내기(&X)');
+  AppendMenuW(mb, MF_POPUP, m, '파일(&F)');
+  m := CreatePopupMenu;
+  AddItem(m, IDM_UNDO, '실행 취소(&U)' + #9 + 'Ctrl+Z');
+  AddItem(m, IDM_REDO, '다시 실행(&R)' + #9 + 'Ctrl+Y');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
+  AddItem(m, IDM_CUT, '잘라내기(&T)' + #9 + 'Ctrl+X');
+  AddItem(m, IDM_COPY, '복사(&C)' + #9 + 'Ctrl+C');
+  AddItem(m, IDM_PASTE, '붙여넣기(&P)' + #9 + 'Ctrl+V');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
+  AddItem(m, IDM_SELALL, '모두 선택(&A)' + #9 + 'Ctrl+A');
+  AppendMenuW(mb, MF_POPUP, m, '편집(&E)');
+  m := CreatePopupMenu;
+  AddItem(m, IDM_BUILD, '빌드(&B)' + #9 + 'F7');
+  AddItem(m, IDM_BUILDRUN, '빌드 후 실행(&R)' + #9 + 'F9');
+  AddItem(m, IDM_RUN, '실행만(&E)' + #9 + 'Ctrl+F9');
+  AddItem(m, IDM_STOP, '중지(&S)' + #9 + 'Ctrl+F2');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
+  AddItem(m, IDM_PACK, '배포용 exe 만들기(&P)' + #9 + 'Ctrl+F7');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
+  AddItem(m, IDM_NEXTERR, '다음 오류/경고(&N)' + #9 + 'F8');
+  AppendMenuW(mb, MF_POPUP, m, '빌드(&B)');
+  m := CreatePopupMenu;
+  AddItem(m, IDM_SETEXE, '컴파일러 경로 지정(&P)...');
+  AddItem(m, IDM_RELOAD, '프로필 다시 읽기(&L)');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
+  AddItem(m, IDM_REGSVR, 'OCX/DLL 등록 (regsvr32)...');
+  AddItem(m, IDM_OCXINFO, 'OCX/DLL 컨트롤 정보 조회 (CLSID/ProgID)...');
+  AddItem(m, IDM_NETTYPES, '.NET 어셈블리에서 컨트롤 찾기...');
+  AppendMenuW(mb, MF_POPUP, m, '도구(&T)');
+  m := CreatePopupMenu;
+  AddItem(m, IDM_ABOUT, '정보(&A)...');
+  AppendMenuW(mb, MF_POPUP, m, '도움말(&H)');
+  Result := mb;
+end;
+
+procedure MakeAccel;
+var
+  a: array[0..11] of ACCEL;
+  procedure A1(i: Integer; Virt: Byte; Key, Cmd: Word);
+  begin
+    a[i].fVirt := Virt or FVIRTKEY;
+    a[i].key := Key;
+    a[i].cmd := Cmd;
+  end;
+begin
+  A1(0, FCONTROL, Ord('N'), IDM_NEW);
+  A1(1, FCONTROL, Ord('O'), IDM_OPEN);
+  A1(2, FCONTROL, Ord('S'), IDM_SAVE);
+  A1(3, FCONTROL, Ord('W'), IDM_CLOSE);
+  A1(4, 0, VK_F7, IDM_BUILD);
+  A1(5, 0, VK_F9, IDM_BUILDRUN);
+  A1(6, FCONTROL, VK_F9, IDM_RUN);
+  A1(7, FCONTROL, VK_F2, IDM_STOP);
+  A1(8, 0, VK_F8, IDM_NEXTERR);
+  A1(9, FCONTROL or FSHIFT, Ord('N'), IDM_NEWFORM);
+  A1(10, 0, VK_F12, IDM_TOGGLE);
+  A1(11, FCONTROL, VK_F7, IDM_PACK);
+  hAccel := CreateAcceleratorTable(a[0], Length(a));
+end;
+
+{ ---------------------------------------------------------------- 프로필 콤보 }
+
+procedure FillCombo;
+var
+  i: Integer;
+begin
+  SendMessageW(hCombo, CB_RESETCONTENT, 0, 0);
+  for i := 0 to High(Profiles) do
+    SendMessageW(hCombo, CB_ADDSTRING, 0, LPARAM(PWideChar(Profiles[i].Name)));
+  if Length(Profiles) > 0 then
+    SendMessageW(hCombo, CB_SETCURSEL, 0, 0);
+end;
+
+procedure ComboChanged;
+var
+  p: Integer;
+begin
+  if Cur < 0 then Exit;
+  if Docs[Cur].Kind = 1 then
+  begin
+    SendMessageW(hCombo, CB_SETCURSEL, Docs[Cur].Prof, 0);     { 폼의 컴파일러는 바꿀 수 없음 }
+    Exit;
+  end;
+  p := ComboProfile;
+  Docs[Cur].Prof := p;
+  ApplyStyles(p);
+  ApplyLexer(p);
+  UpdateStatus;
+  SetFocus(hSci);
+end;
+
+procedure ReloadProfiles;
+var
+  i: Integer;
+begin
+  LoadProfiles(AppDir + 'profiles');
+  FillCombo;
+  for i := 0 to High(Docs) do
+    if Docs[i].Prof > High(Profiles) then Docs[i].Prof := 0;
+  if Cur >= 0 then
+  begin
+    SendMessageW(hCombo, CB_SETCURSEL, Docs[Cur].Prof, 0);
+    ApplyStyles(Docs[Cur].Prof);
+    ApplyLexer(Docs[Cur].Prof);
+  end;
+end;
+
+{ ---------------------------------------------------------------- 창 프로시저 }
+
+function MkChild(const Cls, Txt: UnicodeString; Style: DWORD; Id: Integer;
+  ExStyle: DWORD = 0): HWND;
+begin
+  Result := CreateWindowExW(ExStyle, PWideChar(Cls), PWideChar(Txt), WS_CHILD or WS_VISIBLE or Style,
+    0, 0, 10, 10, hMain, HMENU(PtrUInt(Id)), HInstance, nil);
+  if (Result <> 0) and (UIFont <> 0) then
+    SendMessageW(Result, WM_SETFONT, WPARAM(UIFont), 1);
+end;
+
+procedure CreateChildren;
+begin
+  hLabel := MkChild('STATIC', '컴파일러:', SS_CENTERIMAGE_, 0);
+  hCombo := MkChild('COMBOBOX', '', CBS_DROPDOWNLIST or WS_VSCROLL or WS_TABSTOP, ID_COMBO);
+  hBtnBuild := MkChild('BUTTON', '빌드 (F7)', BS_PUSHBUTTON or WS_TABSTOP, ID_BTN_BUILD);
+  hBtnRun := MkChild('BUTTON', '실행 (F9)', BS_PUSHBUTTON or WS_TABSTOP, ID_BTN_RUN);
+  hBtnStop := MkChild('BUTTON', '중지', BS_PUSHBUTTON or WS_TABSTOP, ID_BTN_STOP);
+  hTab := MkChild('SysTabControl32', '', WS_CLIPSIBLINGS or TCS_FOCUSNEVER, ID_TAB);
+  hSci := CreateWindowExW(0, 'Scintilla', '', WS_CHILD or WS_VISIBLE or WS_CLIPCHILDREN or WS_TABSTOP,
+    0, 0, 10, 10, hMain, HMENU(PtrUInt(ID_SCI)), HInstance, nil);
+  hOut := MkChild('LISTBOX', '', LBS_OWNERDRAWFIXED or LBS_NOTIFY or LBS_NOINTEGRALHEIGHT or
+    WS_VSCROLL or WS_HSCROLL or WS_BORDER, ID_OUT);
+  SendMessageW(hOut, LB_SETHORIZONTALEXTENT, S(3000), 0);
+  hStatus := CreateWindowExW(0, 'msctls_statusbar32', '', WS_CHILD or WS_VISIBLE, 0, 0, 0, 0,
+    hMain, HMENU(PtrUInt(ID_STATUS)), HInstance, nil);
+  if UIFont <> 0 then SendMessageW(hStatus, WM_SETFONT, WPARAM(UIFont), 1);
+  CreateDesigner(hMain, HInstance, Dpi, UIFont);
+  OnDesignChanged := @DesignChangedImpl;
+  OnDesignDblClick := @DesignDblClickImpl;
+end;
+
+procedure DoCommand(Id: Integer; Notify: Integer);
+begin
+  case Id of
+    IDM_NEW: NewFile;
+    IDM_OPEN: DoOpenDialog;
+    IDM_SAVE: SaveDoc(Cur, False);
+    IDM_SAVEAS: SaveDoc(Cur, True);
+    IDM_CLOSE: CloseDoc(Cur);
+    IDM_EXIT: SendMessageW(hMain, WM_CLOSE, 0, 0);
+    IDM_NEWFORM: NewForm;
+    IDM_TOGGLE: ToggleFormCode;
+    IDM_UNDO: if IsForm(Cur) then DesignerUndo else Sci(hSci, SCI_UNDO);
+    IDM_REDO: if IsForm(Cur) then DesignerRedo else Sci(hSci, SCI_REDO);
+    IDM_CUT: if IsForm(Cur) then DesignerCut else Sci(hSci, SCI_CUT);
+    IDM_COPY: if IsForm(Cur) then DesignerCopy else Sci(hSci, SCI_COPY);
+    IDM_PASTE: if IsForm(Cur) then DesignerPaste else Sci(hSci, SCI_PASTE);
+    IDM_SELALL: if IsForm(Cur) then DesignerSelectAll else Sci(hSci, SCI_SELECTALL);
+    IDM_PACK: DoPack;
+    IDM_BUILD, ID_BTN_BUILD: DoBuild(False);
+    IDM_BUILDRUN, ID_BTN_RUN: DoBuild(True);
+    IDM_RUN: RunCurrent;
+    IDM_STOP, ID_BTN_STOP: StopCapture;
+    IDM_NEXTERR: NextError;
+    IDM_SETEXE:
+      if (Cur >= 0) and (Docs[Cur].Prof >= 0) then
+      begin
+        if BrowseExe(Docs[Cur].Prof) then
+          Msg('컴파일러 경로: ' + Profiles[Docs[Cur].Prof].ExePath);
+      end;
+    IDM_RELOAD: ReloadProfiles;
+    IDM_ABOUT: ShowAbout(hMain, Dpi, BuildInfoText);
+    IDM_REGSVR: DoRegsvr;
+    IDM_OCXINFO: DoOcxInfo;
+    IDM_NETTYPES: DoNetTypes;
+    ID_COMBO:
+      if Notify = CBN_SELCHANGE then ComboChanged;
+    ID_OUT:
+      if Notify = LBN_DBLCLK then
+      begin
+        Notify := Integer(SendMessageW(hOut, LB_GETCURSEL, 0, 0));
+        if (Notify >= 0) and (Notify <= High(OutLines)) then JumpTo(OutLines[Notify]);
+      end;
+  end;
+end;
+
+function CloseAllOk: Boolean;
+var
+  i: Integer;
+begin
+  Result := True;
+  for i := 0 to High(Docs) do
+    if not ConfirmClose(i) then Exit(False);
+end;
+
+procedure SaveWindowState;
+var
+  wp: TWindowPlacement;
+begin
+  wp.length := SizeOf(wp);
+  if GetWindowPlacement(hMain, @wp) then
+  begin
+    Settings.SetInt('Window', 'Left', wp.rcNormalPosition.Left);
+    Settings.SetInt('Window', 'Top', wp.rcNormalPosition.Top);
+    Settings.SetInt('Window', 'Width', wp.rcNormalPosition.Right - wp.rcNormalPosition.Left);
+    Settings.SetInt('Window', 'Height', wp.rcNormalPosition.Bottom - wp.rcNormalPosition.Top);
+    Settings.SetInt('Window', 'Maximized', Ord(wp.showCmd = SW_SHOWMAXIMIZED));
+  end;
+  Settings.SetInt('Window', 'OutH', MulDiv(OutH, 96, Dpi));
+  SaveSettings;
+end;
+
+function WndProc(Wnd: HWND; AMsg: UINT; WP: WPARAM; LP: LPARAM): LRESULT; stdcall;
+var
+  hdr: PSCNotification;
+  nm: PNMHdr;
+  pt: TPoint;
+  r: TRect;
+  mmi: PMinMaxInfo;
+  hd: HDROP;
+  i, n: Integer;
+  buf: array[0..1023] of WideChar;
+begin
+  Result := 0;
+  if AMsg = WM_DS_ENDEDIT then
+  begin
+    DesignerEndEdit(WP <> 0);
+    Exit;
+  end;
+  case AMsg of
+    WM_CREATE:
+      begin
+        hMain := Wnd;
+        CreateChildren;
+        SetMenu(Wnd, BuildMenu);
+        DragAcceptFiles(Wnd, True);
+        Exit;
+      end;
+    WM_SIZE:
+      begin
+        DoLayout;
+        Exit;
+      end;
+    WM_GETMINMAXINFO:
+      begin
+        mmi := PMinMaxInfo(LP);
+        mmi^.ptMinTrackSize.X := S(640);
+        mmi^.ptMinTrackSize.Y := S(420);
+        Exit;
+      end;
+    WM_SETFOCUS:
+      begin
+        if hSci <> 0 then SetFocus(hSci);
+        Exit;
+      end;
+    WM_COMMAND:
+      begin
+        if not DesignerCommand(LoWord(WP), HiWord(WP)) then
+          DoCommand(LoWord(WP), HiWord(WP));
+        Exit;
+      end;
+    WM_MEASUREITEM:
+      begin
+        PMeasureItemStruct(LP)^.itemHeight := S(18);
+        Result := 1;
+        Exit;
+      end;
+    WM_DRAWITEM:
+      begin
+        if WP = ID_OUT then DrawOutItem(PDrawItemStruct(LP))
+        else if WP = ID_DS_PROPS then DesignerDrawItem(PDrawItemStruct(LP));
+        Result := 1;
+        Exit;
+      end;
+    WM_NOTIFY:
+      begin
+        hdr := PSCNotification(LP);
+        if hdr^.hwndFrom = hSci then
+        begin
+          case hdr^.code of
+            SCN_UPDATEUI: UpdateStatus;
+            SCN_SAVEPOINTLEFT: if (not Switching) and (not IsForm(Cur)) then SetModified(Cur, True);
+            SCN_SAVEPOINTREACHED: if (not Switching) and (not IsForm(Cur)) then SetModified(Cur, False);
+            SCN_CHARADDED: AutoIndent(hdr^.ch);
+          end;
+        end
+        else
+        begin
+          nm := PNMHdr(LP);
+          if (nm^.hwndFrom = hTab) and (Integer(nm^.code) = TCN_SELCHANGE) then
+            ActivateDoc(Integer(SendMessageW(hTab, TCM_GETCURSEL, 0, 0)));
+        end;
+        Exit;
+      end;
+    WM_BUILD_LINES:
+      begin
+        DrainBuildLines;
+        Exit;
+      end;
+    WM_BUILD_DONE:
+      begin
+        BuildDone(DWORD(WP));
+        Exit;
+      end;
+    WM_SETCURSOR:
+      begin
+        if LoWord(LP) = HTCLIENT then
+        begin
+          GetCursorPos(pt);
+          ScreenToClient(Wnd, pt);
+          r := SplitterRect;
+          if PtInRect(r, pt) then
+          begin
+            SetCursor(LoadCursor(0, IDC_SIZENS));
+            Result := 1;
+            Exit;
+          end;
+        end;
+      end;
+    WM_LBUTTONDOWN:
+      begin
+        pt.X := SmallInt(LoWord(LP));
+        pt.Y := SmallInt(HiWord(LP));
+        r := SplitterRect;
+        if PtInRect(r, pt) then
+        begin
+          Dragging := True;
+          SetCapture(Wnd);
+        end;
+        Exit;
+      end;
+    WM_MOUSEMOVE:
+      begin
+        if Dragging then
+        begin
+          GetClientRect(Wnd, r);
+          GetWindowRect(hStatus, r);
+          n := r.Bottom - r.Top;                 { 상태줄 높이 }
+          GetClientRect(Wnd, r);
+          OutH := r.Bottom - n - SmallInt(HiWord(LP)) - S(2);
+          DoLayout;
+        end;
+        Exit;
+      end;
+    WM_LBUTTONUP:
+      begin
+        if Dragging then
+        begin
+          Dragging := False;
+          ReleaseCapture;
+        end;
+        Exit;
+      end;
+    WM_DROPFILES:
+      begin
+        hd := HDROP(WP);
+        n := Integer(DragQueryFileW(hd, UINT(-1), nil, 0));
+        for i := 0 to n - 1 do
+        begin
+          DragQueryFileW(hd, i, @buf[0], Length(buf));
+          OpenFile(UnicodeString(PWideChar(@buf[0])));
+        end;
+        DragFinish(hd);
+        Exit;
+      end;
+    WM_CLOSE:
+      begin
+        if BuildBusy then StopCapture;
+        if not CloseAllOk then Exit;
+        SaveWindowState;
+        DestroyWindow(Wnd);
+        Exit;
+      end;
+    WM_DESTROY:
+      begin
+        PostQuitMessage(0);
+        Exit;
+      end;
+  end;
+  Result := DefWindowProcW(Wnd, AMsg, WP, LP);
+end;
+
+{ ---------------------------------------------------------------- 시작 }
+
+function LoadSci: Boolean;
+begin
+  hSciDll := LoadLibraryW(PWideChar(AppDir + 'Scintilla.dll'));
+  if hSciDll = 0 then hSciDll := LoadLibraryW(PWideChar(AppDir + 'SciLexer.dll'));
+  Result := hSciDll <> 0;
+  if not Result then Exit;
+  hLexDll := LoadLibraryW(PWideChar(AppDir + 'Lexilla.dll'));
+  CreateLexerFn := nil;
+  if hLexDll <> 0 then
+    Pointer(CreateLexerFn) := GetProcAddress(hLexDll, 'CreateLexer');
+  if not Assigned(CreateLexerFn) then
+    Pointer(CreateLexerFn) := GetProcAddress(hSciDll, 'CreateLexer');
+end;
+
+procedure MakeFonts;
+begin
+  UIFont := CreateFontW(-MulDiv(9, Dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH or FF_DONTCARE,
+    'Segoe UI');
+  CodeFont := CreateFontW(-MulDiv(9, Dpi, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET,
+    OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, FIXED_PITCH or FF_MODERN,
+    'Consolas');
+end;
+
+procedure RunIDE;
+var
+  wc: WNDCLASSW;
+  icc: TINITCOMMONCONTROLSEX;
+  dc: HDC;
+  m: TMsg;
+  i, x, y, w, h: Integer;
+  cmdShow: Integer;
+  modBuf: array[0..1023] of WideChar;
+  argv: PPWideChar;
+  argc: LongInt;
+begin
+  GetModuleFileNameW(0, @modBuf[0], Length(modBuf));
+  AppDir := DirOf(UnicodeString(PWideChar(@modBuf[0]))) + '\';
+  SettingsPath := AppDir + 'ide.ini';
+  OrigPath := GetEnvW('PATH');
+  dc := GetDC(0);
+  Dpi := GetDeviceCaps(dc, LOGPIXELSX);
+  ReleaseDC(0, dc);
+  if Dpi < 96 then Dpi := 96;
+
+  ShowSplash(Dpi);
+  SplashStatus('Scintilla 에디터 로드 중...', 8);
+  if not LoadSci then
+  begin
+    CloseSplash(0);
+    MessageBoxW(0, 'Scintilla.dll 을(를) 찾을 수 없습니다.' + #13#10 +
+      'MultiIDE.exe 와 같은 폴더에 Scintilla.dll(필요하면 Lexilla.dll 포함)을 넣어 주세요.' + #13#10 +
+      '(exe 와 DLL 의 비트수(32/64)가 같아야 합니다. 자세한 내용은 README.md)',
+      'MultiIDE', MB_OK or MB_ICONERROR);
+    Exit;
+  end;
+
+  SplashStatus('설정과 프로필 읽는 중...', 22);
+  LoadSettings;
+  OutH := S(Settings.GetInt('Window', 'OutH', 170));
+  LoadProfiles(AppDir + 'profiles');
+  MakeFonts;
+  for i := 0 to High(Profiles) do
+  begin
+    SplashStatus('컴파일러 찾는 중: ' + Profiles[i].Name, 30 + (i * 55) div Length(Profiles));
+    ResolveExe(Profiles[i], SavedExe(Profiles[i]));
+  end;
+  SplashStatus('아이콘과 창 만드는 중...', 90);
+  hIconBig := MakeAppIcon(32);
+  hIconSm := MakeAppIcon(16);
+
+  icc.dwSize := SizeOf(icc);
+  icc.dwICC := ICC_TAB_CLASSES or ICC_BAR_CLASSES or ICC_STANDARD_CLASSES;
+  InitCommonControlsEx(icc);
+
+  FillChar(wc, SizeOf(wc), 0);
+  wc.style := CS_HREDRAW or CS_VREDRAW;
+  wc.lpfnWndProc := @WndProc;
+  wc.hInstance := HInstance;
+  wc.hCursor := LoadCursor(0, IDC_ARROW);
+  wc.hIcon := hIconBig;
+  wc.hbrBackground := HBRUSH(COLOR_BTNFACE + 1);
+  wc.lpszClassName := CLS_MAIN;
+  RegisterClassW(wc);
+
+  x := Integer(CW_USEDEFAULT);
+  y := Integer(CW_USEDEFAULT);
+  w := S(1100);
+  h := S(720);
+  if Settings.GetInt('Window', 'Width', 0) > 200 then
+  begin
+    x := Settings.GetInt('Window', 'Left', x);
+    y := Settings.GetInt('Window', 'Top', y);
+    w := Settings.GetInt('Window', 'Width', w);
+    h := Settings.GetInt('Window', 'Height', h);
+    if (x < -2000) or (x > GetSystemMetrics(SM_CXSCREEN) - 100) then x := Integer(CW_USEDEFAULT);
+    if (y < -2000) or (y > GetSystemMetrics(SM_CYSCREEN) - 100) then y := Integer(CW_USEDEFAULT);
+  end;
+  hMain := CreateWindowExW(0, CLS_MAIN, 'MultiIDE', WS_OVERLAPPEDWINDOW or WS_CLIPCHILDREN,
+    x, y, w, h, 0, 0, HInstance, nil);
+  if hMain = 0 then
+  begin
+    CloseSplash(0);
+    Exit;
+  end;
+  SendMessageW(hMain, WM_SETICON, ICON_BIG, LPARAM(hIconBig));
+  SendMessageW(hMain, WM_SETICON, ICON_SMALL, LPARAM(hIconSm));
+
+  MakeAccel;
+  FillCombo;
+  DoLayout;
+  if Settings.GetInt('Window', 'Maximized', 0) <> 0 then cmdShow := SW_SHOWMAXIMIZED
+  else cmdShow := SW_SHOWNORMAL;
+  CloseSplash(1500);
+  ShowWindow(hMain, cmdShow);
+  UpdateWindow(hMain);
+
+  if Length(Profiles) = 0 then
+    AddOut('profiles 폴더에서 프로필(.ini)을 찾지 못했습니다: ' + AppDir + 'profiles', 3);
+
+  argc := 0;
+  argv := CommandLineToArgvW(GetCommandLineW, @argc);
+  if argv <> nil then
+  begin
+    for i := 1 to argc - 1 do
+      OpenFile(UnicodeString(argv[i]));
+    LocalFree(HLOCAL(argv));
+  end;
+  if Length(Docs) = 0 then NewFile;
+
+  while GetMessageW(m, 0, 0, 0) do
+  begin
+    if TranslateAcceleratorW(hMain, hAccel, m) = 0 then
+    begin
+      TranslateMessage(m);
+      DispatchMessageW(m);
+    end;
+  end;
+end;
+
+end.

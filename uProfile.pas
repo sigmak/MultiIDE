@@ -1,0 +1,308 @@
+unit uProfile;
+{ 컴파일러 프로필(profiles\*.ini) 로드, 실행 파일 탐색, 명령어 치환 }
+{$mode objfpc}{$H+}{$modeswitch unicodestrings}{$codepage utf8}
+
+interface
+
+const
+  KIND_COMMENT  = 0;
+  KIND_NUMBER   = 1;
+  KIND_KEYWORD  = 2;
+  KIND_KEYWORD2 = 3;
+  KIND_STRING   = 4;
+  KIND_PREPROC  = 5;
+  KIND_OPERATOR = 6;
+
+type
+  TStyleRule = record
+    Style, Kind: Integer;
+  end;
+
+  TProfile = record
+    Id, Name, Exts, ExeName, Candidates, IgnorePath: UnicodeString;
+    BuildCmd, RunCmd: UnicodeString;
+    CodeGen: UnicodeString;               { 폼 디자이너 코드 생성기 id (없으면 폼 미지원) }
+    CodeExt: UnicodeString;               { 폼에서 생성하는 소스의 확장자 (없으면 Exts 의 첫 항목) }
+    RunGui: UnicodeString;                { 소스에 MIDE:GUI=1 이 있을 때 쓰는 실행 명령 }
+    Flags: UnicodeString;                 { {flags} 기본값 (소스에 MIDE:FLAGS= 가 없을 때) }
+    Pack, PackOut, PackNote, PackDone: UnicodeString;   { 배포용 exe 만들기 (없으면 빌드 결과가 이미 exe) }
+    PackGui, PackConsole: UnicodeString;  { {guiflag} 값 }
+    Pause: Integer;                       { 0 안 함, 1 항상, 2 자동(콘솔 exe 일 때) }
+    ErrRe: UnicodeString;
+    GFile, GLine, GCol: Integer;          { 정규식 그룹 번호 }
+    Lexer: AnsiString;
+    Keywords: array[0..3] of AnsiString;
+    Styles: array of TStyleRule;
+    TabWidth: Integer;
+    UseTabs: Boolean;
+    ExePath: UnicodeString;               { 확인된 컴파일러 경로 }
+  end;
+
+var
+  Profiles: array of TProfile;
+
+procedure LoadProfiles(const Dir: UnicodeString);
+function ProfileForExt(const Ext: UnicodeString): Integer;
+function ResolveExe(var P: TProfile; const Saved: UnicodeString): Boolean;
+function ExpandCmd(const Tpl: UnicodeString; const P: TProfile;
+  const FilePath: UnicodeString; const AFlags: UnicodeString = ''): UnicodeString;
+procedure ReadDirectives(const Path: UnicodeString; out HasFlags: Boolean;
+  out Flags: UnicodeString; out Gui: Boolean; out AutoFlags: UnicodeString);
+function OutExePath(const FilePath: UnicodeString): UnicodeString;
+function AllExtsFilter: UnicodeString;
+
+implementation
+
+uses
+  Windows, SysUtils, uIni, uUtil;
+
+procedure ParseStyles(const S: UnicodeString; Kind: Integer; var P: TProfile);
+var
+  i, st, v: Integer;
+  tok: UnicodeString;
+begin
+  st := 1;
+  for i := 1 to Length(S) + 1 do
+    if (i > Length(S)) or (S[i] = ',') then
+    begin
+      tok := Trim(Copy(S, st, i - st));
+      st := i + 1;
+      v := StrToIntDef(tok, -1);
+      if v >= 0 then
+      begin
+        SetLength(P.Styles, Length(P.Styles) + 1);
+        P.Styles[High(P.Styles)].Style := v;
+        P.Styles[High(P.Styles)].Kind := Kind;
+      end;
+    end;
+end;
+
+function IniToProfile(Ini: TIni; const Id: UnicodeString): TProfile;
+const
+  S = 'Profile';
+var
+  i: Integer;
+  ps: UnicodeString;
+begin
+  Result.Id := Id;
+  Result.Name := Ini.Get(S, 'Name', Id);
+  Result.Exts := ';' + LowerCase(Ini.Get(S, 'Exts', '')) + ';';
+  Result.ExeName := Ini.Get(S, 'Exe', '');
+  Result.Candidates := Ini.Get(S, 'Candidates', '');
+  Result.IgnorePath := Ini.Get(S, 'IgnorePath', '');
+  Result.CodeGen := Ini.Get(S, 'CodeGen', '');
+  Result.CodeExt := LowerCase(Ini.Get(S, 'CodeExt', ''));
+  Result.RunGui := Ini.Get(S, 'RunGui', '');
+  Result.Flags := Ini.Get(S, 'Flags', '');
+  Result.Pack := Ini.Get(S, 'Pack', '');
+  Result.PackOut := Ini.Get(S, 'PackOut', '');
+  Result.PackNote := Ini.Get(S, 'PackNote', '');
+  Result.PackDone := Ini.Get(S, 'PackDone', '');
+  Result.PackGui := Ini.Get(S, 'PackGui', '');
+  Result.PackConsole := Ini.Get(S, 'PackConsole', '');
+  Result.BuildCmd := Ini.Get(S, 'Build', '');
+  Result.RunCmd := Ini.Get(S, 'Run', '');
+  ps := LowerCase(Ini.Get(S, 'Pause', 'auto'));
+  if (ps = '1') or (ps = 'yes') then Result.Pause := 1
+  else if (ps = '0') or (ps = 'no') then Result.Pause := 0
+  else Result.Pause := 2;
+  Result.ErrRe := Ini.Get(S, 'ErrRe', '');
+  Result.GFile := Ini.GetInt(S, 'ErrFile', 1);
+  Result.GLine := Ini.GetInt(S, 'ErrLine', 2);
+  Result.GCol := Ini.GetInt(S, 'ErrCol', 0);
+  Result.Lexer := AnsiString(Ini.Get(S, 'Lexer', ''));
+  for i := 0 to 3 do
+    Result.Keywords[i] := AnsiString(Ini.Get(S, 'Keywords' + IntToStr(i), ''));
+  Result.TabWidth := Ini.GetInt(S, 'TabWidth', 4);
+  Result.UseTabs := Ini.GetInt(S, 'UseTabs', 0) <> 0;
+  Result.ExePath := '';
+  SetLength(Result.Styles, 0);
+  ParseStyles(Ini.Get(S, 'Style.Comment', ''), KIND_COMMENT, Result);
+  ParseStyles(Ini.Get(S, 'Style.Number', ''), KIND_NUMBER, Result);
+  ParseStyles(Ini.Get(S, 'Style.Keyword', ''), KIND_KEYWORD, Result);
+  ParseStyles(Ini.Get(S, 'Style.Keyword2', ''), KIND_KEYWORD2, Result);
+  ParseStyles(Ini.Get(S, 'Style.String', ''), KIND_STRING, Result);
+  ParseStyles(Ini.Get(S, 'Style.Preproc', ''), KIND_PREPROC, Result);
+  ParseStyles(Ini.Get(S, 'Style.Operator', ''), KIND_OPERATOR, Result);
+end;
+
+procedure LoadProfiles(const Dir: UnicodeString);
+var
+  fd: TWin32FindDataW;
+  h: THandle;
+  names: array of UnicodeString;
+  i, j: Integer;
+  nm: UnicodeString;
+  raw: RawByteString;
+  ini: TIni;
+begin
+  SetLength(Profiles, 0);
+  SetLength(names, 0);
+  h := FindFirstFileW(PWideChar(Dir + '\*.ini'), fd);
+  if h <> INVALID_HANDLE_VALUE then
+  begin
+    repeat
+      nm := UnicodeString(PWideChar(@fd.cFileName[0]));
+      SetLength(names, Length(names) + 1);
+      j := High(names);
+      while (j > 0) and (UnicodeCompareText(names[j - 1], nm) > 0) do
+      begin
+        names[j] := names[j - 1];
+        Dec(j);
+      end;
+      names[j] := nm;
+    until not FindNextFileW(h, fd);
+    Windows.FindClose(h);
+  end;
+  for i := 0 to High(names) do
+  begin
+    if not ReadFileBytes(Dir + '\' + names[i], raw) then Continue;
+    ini := TIni.Create;
+    try
+      ini.LoadFromBytes(raw);
+      SetLength(Profiles, Length(Profiles) + 1);
+      Profiles[High(Profiles)] := IniToProfile(ini, BaseOf(names[i]));
+    finally
+      ini.Free;
+    end;
+  end;
+end;
+
+function ProfileForExt(const Ext: UnicodeString): Integer;
+var
+  i: Integer;
+  e: UnicodeString;
+begin
+  e := ';' + LowerCase(Ext) + ';';
+  for i := 0 to High(Profiles) do
+    if Pos(e, Profiles[i].Exts) > 0 then
+      Exit(i);
+  Result := -1;
+end;
+
+function ResolveExe(var P: TProfile; const Saved: UnicodeString): Boolean;
+var
+  i, st: Integer;
+  list, c, r: UnicodeString;
+begin
+  P.ExePath := '';
+  if (Saved <> '') and FileExists(Saved) then
+  begin
+    P.ExePath := Saved;
+    Exit(True);
+  end;
+  list := P.Candidates;
+  st := 1;
+  for i := 1 to Length(list) + 1 do
+    if (i > Length(list)) or (list[i] = ';') then
+    begin
+      c := Trim(Copy(list, st, i - st));
+      st := i + 1;
+      if c = '' then Continue;
+      c := ExpandEnv(c);
+      r := '';
+      if (Pos('*', c) > 0) or (Pos('?', c) > 0) then
+        r := GlobFirst(c)
+      else if FileExists(c) then
+        r := c;
+      if r <> '' then
+      begin
+        P.ExePath := r;
+        Exit(True);
+      end;
+    end;
+  if P.ExeName <> '' then
+    P.ExePath := FindInPath(P.ExeName, P.IgnorePath);
+  Result := P.ExePath <> '';
+end;
+
+function OutExePath(const FilePath: UnicodeString): UnicodeString;
+begin
+  Result := DirOf(FilePath) + '\' + BaseOf(FilePath) + '.exe';
+end;
+
+// 자리표시자 치환: exe, exedir, exeroot, file, dir, name, out (중괄호로 감쌈)
+function ExpandCmd(const Tpl: UnicodeString; const P: TProfile;
+  const FilePath: UnicodeString; const AFlags: UnicodeString): UnicodeString;
+var
+  exedir, exeroot: UnicodeString;
+begin
+  exedir := DirOf(P.ExePath);
+  exeroot := DirOf(exedir);
+  Result := Tpl;
+  Result := UnicodeStringReplace(Result, '{flags}', AFlags, [rfReplaceAll, rfIgnoreCase]);
+  Result := UnicodeStringReplace(Result, '{exeroot}', exeroot, [rfReplaceAll, rfIgnoreCase]);
+  Result := UnicodeStringReplace(Result, '{exedir}', exedir, [rfReplaceAll, rfIgnoreCase]);
+  Result := UnicodeStringReplace(Result, '{exe}', P.ExePath, [rfReplaceAll, rfIgnoreCase]);
+  Result := UnicodeStringReplace(Result, '{file}', FilePath, [rfReplaceAll, rfIgnoreCase]);
+  Result := UnicodeStringReplace(Result, '{dir}', DirOf(FilePath), [rfReplaceAll, rfIgnoreCase]);
+  Result := UnicodeStringReplace(Result, '{name}', BaseOf(FilePath), [rfReplaceAll, rfIgnoreCase]);
+  Result := UnicodeStringReplace(Result, '{out}', OutExePath(FilePath), [rfReplaceAll, rfIgnoreCase]);
+end;
+
+{ 소스 앞부분의 지시문 읽기:  MIDE:FLAGS=<빌드 옵션>   MIDE:AUTOFLAGS=<디자이너가 정하는 추가 옵션>
+  MIDE:GUI=1 (GUI 프로그램: 실행 후 대기하지 않음) }
+function DirectiveValue(const D: RawByteString; const Key: RawByteString; out Found: Boolean): UnicodeString;
+var
+  p, q: Integer;
+  line: RawByteString;
+  t: UnicodeString;
+begin
+  Result := '';
+  Found := False;
+  p := Pos(Key, D);
+  if p = 0 then Exit;
+  Found := True;
+  p := p + Length(Key);
+  q := p;
+  while (q <= Length(D)) and (D[q] <> #13) and (D[q] <> #10) do
+    Inc(q);
+  line := Copy(D, p, q - p);
+  t := BytesToWide(line);
+  q := Pos('*/', t);
+  if q > 0 then t := Copy(t, 1, q - 1);
+  Result := Trim(t);
+end;
+
+procedure ReadDirectives(const Path: UnicodeString; out HasFlags: Boolean;
+  out Flags: UnicodeString; out Gui: Boolean; out AutoFlags: UnicodeString);
+var
+  d: RawByteString;
+  f: Boolean;
+begin
+  HasFlags := False;
+  Flags := '';
+  AutoFlags := '';
+  Gui := False;
+  if not ReadFileBytes(Path, d, 8192) then Exit;
+  Gui := Pos('MIDE:GUI=1', d) > 0;
+  Flags := DirectiveValue(d, 'MIDE:FLAGS=', HasFlags);
+  AutoFlags := DirectiveValue(d, 'MIDE:AUTOFLAGS=', f);
+end;
+
+// 열기 대화상자 필터 문자열(*.pas;*.pp;...) 생성
+function AllExtsFilter: UnicodeString;
+var
+  i, j, st: Integer;
+  e: UnicodeString;
+begin
+  Result := '';
+  for i := 0 to High(Profiles) do
+  begin
+    e := Profiles[i].Exts;
+    st := 1;
+    for j := 1 to Length(e) do
+      if e[j] = ';' then
+      begin
+        if j > st then
+        begin
+          if Result <> '' then Result := Result + ';';
+          Result := Result + '*.' + Copy(e, st, j - st);
+        end;
+        st := j + 1;
+      end;
+  end;
+  if Result = '' then Result := '*.*';
+end;
+
+end.

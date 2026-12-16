@@ -1,0 +1,259 @@
+# MultiIDE
+
+> **상태: 개발 중단(보류) — 5단계 스냅샷, 버전 0.5.0**
+> 완성된 제품이 아니라, 중단 시점의 소스를 공개·보관하기 위해 정리한 저장소입니다.
+> 알려진 한계는 [8. 현재 한계](#8-현재-한계-다음-단계)를 먼저 확인하세요.
+
+Delphi 스타일의 **Windows 전용** 경량 IDE입니다. 하나의 에디터와 폼 디자이너로
+여러 언어의 콘솔/GUI 프로그램을 만들고, 각 언어의 실제 컴파일러로 빌드·실행합니다.
+
+- **에디터**: Scintilla 기반, 탭, 구문 강조, UTF-8/ANSI 자동 판별
+- **빌드/실행**: 컴파일러 프로필(`profiles/*.ini`) 기반, 오류 줄 더블클릭·F8로 위치 점프
+- **폼 디자이너**: 툴박스 + 디자인 화면 + 속성 검사기, 다중 선택, 복사/붙여넣기, 실행 취소
+- **코드 생성**: 폼 모델(`.mfm`)에서 언어별 소스 생성, 사용자 코드는 건드리지 않음
+- **배포 exe**: Python(PyInstaller), Java(jpackage)용 배포 파일 만들기
+- **지원 컴파일러**: FPC, FreeBASIC, Borland C/C++ 5.5, g95, gfortran,
+  OpenCOBOL/GnuCOBOL, Java(JDK), Python 3, C#/.NET Framework, VB.NET/.NET Framework
+
+순수 Win32 API로 작성했고(Free Pascal, LCL 없음) 에디터는 Scintilla를 사용합니다.
+프로젝트 개념 없이 **현재 파일 하나**를 컴파일하는 방식입니다.
+
+## 빠른 시작
+
+1. Windows용 [Free Pascal](https://www.freepascal.org/) 3.2.x를 설치합니다.
+2. 이 폴더에서 `build.bat`을 실행해 `MultiIDE.exe`를 만듭니다.
+3. exe와 **같은 비트수(32/64)**의 `Scintilla.dll`(필요하면 `Lexilla.dll`)을
+   exe 옆에 둡니다. DLL은 이 저장소에 포함되어 있지 않습니다.
+4. `MultiIDE.exe`를 실행하고, `samples/`의 `.mfm` 파일을 열어 폼 디자이너를 확인합니다.
+
+자세한 빌드·사용법은 아래 문서를 참고하세요.
+
+## 1. 빌드
+
+FPC 3.2.x(Windows)가 설치되어 있어야 합니다.
+
+```
+build.bat          (릴리스, 작은 exe)
+build.bat debug    (디버그)
+```
+
+32비트 FPC로 빌드하면 32비트 exe, 64비트 FPC(`ppcx64`)로 빌드하면 64비트 exe가 만들어집니다.
+
+## 2. Scintilla DLL 준비 (필수)
+
+`MultiIDE.exe`와 **같은 폴더**에 넣습니다. **exe와 DLL의 비트수(32/64)가 같아야 합니다.**
+
+- `Scintilla.dll` — https://www.scintilla.org/ (Scintilla 5.x 배포 zip의 `bin` 폴더)
+- `Lexilla.dll` — https://www.scintilla.org/Lexilla.html (구문 강조용 렉서. 없으면 강조 없이 동작)
+- 렉서가 내장된 구버전 `SciLexer.dll`도 `Scintilla.dll`이 없을 때 대신 사용합니다.
+
+## 3. 사용법
+
+| 키 | 동작 |
+|---|---|
+| Ctrl+N / O / S / W | 새 파일 / 열기 / 저장 / 탭 닫기 |
+| F7 | 빌드 |
+| F9 | 빌드 후 실행 |
+| Ctrl+F9 | 실행만 |
+| **Ctrl+F7** | **배포용 exe 만들기** (Python, Java — 아래 7장) |
+| Ctrl+F2 | 빌드 중지 |
+| F8 | 다음 오류/경고 위치로 이동 |
+
+- 상단 콤보박스에서 컴파일러를 고르면 현재 파일의 구문 강조와 빌드/실행 명령이 그 프로필로 바뀝니다. 파일을 열면 확장자로 자동 선택됩니다.
+- 컴파일러는 `profiles\*.ini`의 `Candidates`(와일드카드 지원)와 PATH에서 자동으로 찾습니다. 못 찾으면 처음 빌드할 때 exe 위치를 물어보고, `도구 > 컴파일러 경로 지정`으로 바꿀 수 있습니다. 경로는 `ide.ini`에 저장됩니다.
+- 출력창의 오류 줄을 **더블클릭**하면 해당 파일/줄로 이동합니다. 오류는 빨강, 경고는 주황으로 표시됩니다.
+- 파일을 창에 끌어다 놓아도 열립니다. 인코딩은 UTF-8이 아니면 ANSI(시스템 코드페이지)로 자동 판별하고, 저장 시 원래 인코딩을 유지합니다.
+- 컴파일러 실행 중에도 화면은 멈추지 않습니다(별도 스레드).
+
+## 4. 프로필 (`profiles\*.ini`)
+
+컴파일러를 추가하려면 INI 파일 하나만 복사해서 고치면 됩니다. 메뉴 `도구 > 프로필 다시 읽기`로 재시작 없이 반영됩니다.
+
+| 키 | 설명 |
+|---|---|
+| `Name`, `Exts` | 표시 이름, 확장자(`;` 구분) |
+| `Exe`, `Candidates` | 컴파일러 파일명, 후보 경로(`;` 구분, `*`와 `%환경변수%` 사용 가능) |
+| `Build`, `Run` | 명령 템플릿 (`{flags}` = 소스의 `MIDE:FLAGS=` 값, 없으면 프로필 `Flags`) |
+| `CodeGen`, `CodeExt` | 폼 코드 생성기 id, 생성 소스 확장자(없으면 `Exts`의 첫 항목) |
+| `RunGui` | 소스에 `MIDE:GUI=1`이 있을 때 쓰는 실행 명령 (javaw/pythonw 등) |
+| `Pause` | `auto`(콘솔 exe면 실행 후 대기), `1`, `0` |
+| `ErrRe`, `ErrFile`, `ErrLine`, `ErrCol` | 오류 줄 정규식과 파일/줄/열 그룹 번호 |
+| `Lexer`, `Keywords0..3`, `Style.*` | 구문 강조(Lexilla 렉서 이름, 키워드, 스타일 번호) |
+
+명령 템플릿에서 쓸 수 있는 자리표시자: `{exe}` `{exedir}` `{exeroot}` `{file}` `{dir}` `{name}` `{out}`(= 소스와 같은 폴더의 `이름.exe`).
+
+기본 제공 프로필: FPC, FreeBASIC, Borland C/C++ 5.5, g95, gfortran, **OpenCOBOL/GnuCOBOL**, Java(JDK), Python 3, **C#(.NET Framework), VB.NET(.NET Framework)**.
+- g95는 개발이 중단되어 gfortran을 함께 넣었습니다.
+- BCC 5.5는 `Build`에서 `-I`/`-L`을 직접 지정하므로 `bcc32.cfg` 설정이 필요 없습니다.
+- Python의 "빌드"는 문법 검사(`py_compile`)입니다.
+- **OpenCOBOL/GnuCOBOL**(`cobc`): 콘솔 프로그램용이며 폼은 지원하지 않습니다. 기본은 고정 형식(`-x`)이고, 자유 형식 소스는 첫 줄에 `*> MIDE:FLAGS=-x -free`를 넣으세요. 오류는 `파일:줄: error:` 형식으로 인식되어 더블클릭/F8로 이동합니다.
+
+
+## 5. 폼 디자이너
+
+컴파일러 콤보박스에서 폼 지원 컴파일러(FPC, FreeBASIC, BCC 5.5, gfortran, Java, Python, C#, VB.NET)를 고르고 `파일 > 새 폼`(Ctrl+Shift+N)을 누릅니다. (프로필에 `CodeGen=` 항목이 없는 컴파일러(g95, OpenCOBOL)는 폼을 지원하지 않습니다.)
+
+화면 구성은 왼쪽 **툴박스**, 가운데 **디자인 화면**, 오른쪽 **속성 검사기**입니다.
+
+| 동작 | 방법 |
+|---|---|
+| 컴포넌트 추가 | 툴박스에서 종류 선택 → 폼 위를 클릭 |
+| 이동 / 크기 조절 | 드래그 / 8개 핸들 드래그 (8px 격자에 맞춤). 폼 크기는 폼 빈 곳을 선택한 뒤 오른쪽/아래 핸들 |
+| 속성 편집 | 오른쪽 목록에서 항목 클릭 → 입력 → Enter(적용) / Esc(취소) |
+| 미세 이동 | 방향키(1px), Shift+방향키(8px) |
+| **다중 선택** | Shift/Ctrl+클릭으로 추가·해제, 빈 곳에서 **드래그해 영역 선택**, Ctrl+A 모두 선택. 선택한 것들은 함께 이동/삭제/방향키 이동 |
+| **복사 / 잘라내기 / 붙여넣기 / 복제** | Ctrl+C / X / V / D (다른 폼으로도 붙여넣기 가능. 붙여넣기 때 이름은 자동으로 새로 정해지고 이벤트 연결은 비워짐) |
+| **앞/뒤 순서** | PageUp / PageDown (Ctrl을 같이 누르면 맨 앞 / 맨 뒤). **순서 = 겹침 순서 = 탭 순서** |
+| 삭제 | Delete |
+| 실행 취소 / 다시 실행 | Ctrl+Z / Ctrl+Y |
+| **이벤트 핸들러 만들기** | 컴포넌트를 **더블클릭** → 핸들러 골격을 소스에 추가하고 그 위치로 이동 |
+| 폼 ↔ 소스 전환 | **F12** |
+
+각 컴포넌트의 이벤트는 하나입니다(Button/CheckBox/Radio/Label/ListBox = `OnClick`, Edit/Memo/ComboBox/TrackBar/TreeView/ListView/TabControl/NumericUpDown/RichText = `OnChange`). GroupBox, Panel, ProgressBar, DateTimePicker, Custom은 이벤트가 없습니다.
+
+**GroupBox / Panel은 "틀"입니다.** 다른 컴포넌트를 담는 부모가 아니라 뒤쪽에 깔리는 그림 요소라서(항상 맨 뒤에 추가됩니다), 틀을 옮길 때 안쪽 컴포넌트는 따라 움직이지 않습니다(.NET 백엔드는 예외: 틀 안의 컨트롤이 실제 자식이 되어 실행 시에는 함께 움직입니다). 틀과 안쪽 컴포넌트를 함께 옮기려면 **영역 선택**으로 한꺼번에 선택하세요. (영역 선택은 틀이 영역 안에 완전히 들어올 때만 틀을 선택합니다.)
+
+### 파일 구조
+- `Form1.mfm` — 언어 중립 폼 모델(INI 형식). 디자이너가 읽고 씁니다.
+- `Form1.pas`, `.py`, `.bas`, `.c`, `.f90`, `.java`, `.cs`, `.vb` — 생성되는 소스. 저장(Ctrl+S)할 때마다 갱신됩니다.
+
+소스 안의 `MIDE:HEAD:BEGIN` ~ `MIDE:HEAD:END` 구간만 디자이너가 다시 만듭니다. **그 바깥(핸들러 본문, uses 절 등)은 건드리지 않습니다.** 이 표식을 지우면 자동 갱신이 중단되고 경고가 뜹니다. 이벤트 핸들러는 소스에 정의가 없을 때만 추가되며, 컴포넌트를 지워도 핸들러 코드는 남습니다.
+
+### 컴포넌트와 언어별 지원 범위
+
+툴박스에는 **현재 폼의 컴파일러가 지원하는 컴포넌트만** 표시됩니다.
+
+| 컴포넌트 | 이벤트 | FPC / FreeBASIC / BCC(C) / gfortran | Python | Java | C# / VB.NET |
+|---|---|:-:|:-:|:-:|:-:|
+| Button, Label, Edit, Memo, CheckBox, ListBox, ComboBox | Click / Change | ● | ● | ● | ● |
+| GroupBox, Panel (틀) | 없음 | ● | ● | ● | ●(실제 컨테이너) |
+| RadioButton | Click | ● | ● | ● | ● |
+| ProgressBar | 없음 | ● | ● | ● | ● |
+| TrackBar | Change | ● | ● | ● | ● |
+| TreeView | Change | ● | ● | ● | ● |
+| DateTimePicker | 없음 | ● | – | ● | ● |
+| ListView (열 이름은 쉼표로 구분) | Change | – | ● | ● (JTable) | ● |
+| TabControl (탭 이름은 쉼표로 구분) | Change | – | ● | ● | ● |
+| NumericUpDown | Change | – | ● | ● | ● |
+| RichText | Change | – | ● | ● | ● |
+| **Custom** (DLL/OCX/외부 컨트롤) | 없음 | ● | ● | ● | ● |
+
+- ProgressBar/TrackBar/NumericUpDown은 속성 검사기에서 `Value`와 `Max`를 정합니다.
+- 연속으로 놓은 RadioButton은 한 그룹입니다(순서 = PageUp/PageDown 순서). .NET에서는 같은 컨테이너(폼 또는 틀) 안의 라디오가 한 그룹입니다.
+- Win32 계열(FPC/FreeBASIC/C/gfortran)은 ProgressBar, TrackBar, TreeView, DateTimePicker가 쓰는 공용 컨트롤을 위해 `InitCommonControls`를 자동으로 호출합니다. gfortran은 `-lcomctl32`가 필요하며 `MIDE:AUTOFLAGS` 지시문으로 자동 추가됩니다.
+
+### .NET (C# / VB.NET) 백엔드
+
+- **Windows에 기본 포함된 `csc.exe` / `vbc.exe`(.NET Framework 4)를 그대로 씁니다.** 별도 설치가 필요 없습니다(`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\`).
+- WinForms 코드를 생성합니다. **GroupBox/Panel 안에 완전히 들어오는 컨트롤은 실제 자식 컨트롤**이 되어(위치는 자동으로 상대 좌표로 변환) 틀을 옮기면 같이 움직입니다.
+- 이벤트 핸들러는 `void Button1Click()` (C#) / `Sub Button1Click()` (VB) 형식입니다.
+- 소스 맨 위 `MIDE:FLAGS=/target:winexe ...`가 GUI 프로그램 옵션입니다. 콘솔 프로그램으로 바꾸려면 `/target:exe`로 고치세요.
+
+### Custom 컴포넌트: DLL / OCX / 외부 컨트롤 추가
+
+툴박스에서 **Custom**을 놓고 속성 검사기에서 다음을 채웁니다.
+
+| 속성 | Win32 계열 (FPC/FreeBASIC/C/gfortran) | .NET | Java | Python |
+|---|---|---|---|---|
+| `Class` | 윈도우 클래스 이름 | 컨트롤 형식의 전체 이름 | 클래스 이름 | `모듈.클래스` |
+| `Library` | 만들기 전에 `LoadLibrary` 할 DLL | 참조할 어셈블리 경로(`/r:`로 자동 추가) | – | – |
+| `Style` | 16진수 스타일(`WS_CHILD|WS_VISIBLE`은 자동 포함) | – | – | – |
+| `Text / ProgID` | 윈도우 텍스트 | `Text` | – | – |
+
+- **일반 DLL 컨트롤(윈도우 클래스)**: 예) `Class=RichEdit20W`, `Library=riched20.dll`, `Style=50A10004`. 샘플 `Controls_fpc.mfm` 참고. 배포할 때는 DLL을 exe 옆에 두고 `Library`에는 파일 이름만 적으세요.
+- **ActiveX(OCX)**: `Class=AtlAxWin`, `Text`에 **CLSID 또는 ProgID**(예: `{8856F961-340A-11D0-A96B-00C04FD705A2}`)를 적습니다. 생성 코드가 `atl.dll`의 `AtlAxWinInit`를 호출해 컨트롤을 올려 줍니다(FPC/FreeBASIC/C). OCX는 먼저 등록되어 있어야 합니다. **메서드/속성 호출(IDispatch)은 생성하지 않으므로** 필요하면 코드로 직접 COM을 사용해야 합니다. .NET 쪽 OCX(AxHost 래퍼)와 gfortran의 AtlAxWin은 지원하지 않습니다.
+- **.NET 외부 컨트롤**: `Class=Namespace.MyControl`, `Library=C:\경로\MyControls.dll`.
+- 디자인 화면에서는 점선 상자와 클래스 이름으로 표시됩니다.
+
+`도구` 메뉴의 보조 기능 (PowerShell 사용):
+
+| 메뉴 | 동작 |
+|---|---|
+| OCX/DLL 등록 (regsvr32) | 관리자 권한을 요청해 `regsvr32`로 등록 |
+| OCX/DLL 컨트롤 정보 조회 | 레지스트리에서 CLSID / ProgID / 경로를 찾아 출력창에 표시 |
+| .NET 어셈블리에서 컨트롤 찾기 | 어셈블리 안의 `Control` 파생 형식 이름을 출력창에 표시 → `Class`에 붙여넣기 |
+
+### 언어별 생성 방식
+
+| 컴파일러 | 생성 방식 | 컨트롤 텍스트 읽기/쓰기 (핸들러 안에서) |
+|---|---|---|
+| FPC | Win32 API 직접 호출 (LCL 없음). `hEdit1` = HWND, 핸들러 `procedure Button1Click(Sender: HWND);` | `GetCtlText(hEdit1)` / `SetCtlText(hEdit1, '...')` |
+| FreeBASIC | Win32 API 직접 호출. 핸들러 `sub Button1Click(byval sender as HWND)` | `GetCtlText(hEdit1)` / `SetCtlText(hEdit1, "...")` (ANSI 문자열) |
+| BCC 5.5 (C) | C89 + Win32 API. 핸들러 `static void Button1Click(HWND sender)` | `GetCtlText(hEdit1, buf, 256)` / `SetCtlText(hEdit1, L"...")` (와이드 문자) |
+| gfortran | ISO_C_BINDING + Win32 API. 핸들러 `subroutine Button1Click()` (모듈 `mide_handlers` 안) | `GetCtlText(hEdit1)` / `SetCtlText(hEdit1, '...')` / `MsgBox('내용', '제목')` |
+| Java | Swing (`setBounds` 절대 배치). 핸들러 `void Button1Click()` (클래스 안) | `Edit1.getText()` / `Edit1.setText("...")` |
+| C# / VB.NET | WinForms (`csc`/`vbc`). 핸들러 `void Button1Click()` / `Sub Button1Click()` | `Edit1.Text` / `Edit1.Text = "..."` |
+| Python | tkinter (`place` 배치). 핸들러 `def Button1Click():` | `Edit1.get()` / `Edit1.insert(0, "...")` |
+
+모든 생성 코드는 한글 등 비ASCII 문자를 `\uXXXX`/UTF-16 코드 단위로 내보내는 방식(Python 제외)이라 소스 파일 인코딩과 컴파일러의 문자셋 설정에 영향을 받지 않습니다.
+
+**규칙과 주의점**
+- 소스 맨 위의 `MIDE:FLAGS=...`는 빌드 옵션(프로필의 `{flags}` 자리), `MIDE:GUI=1`은 "GUI 프로그램이니 실행 후 대기하지 말 것"이라는 표시입니다. 지우거나 바꿔도 됩니다(예: FreeBASIC 콘솔 프로그램으로 바꾸려면 `-s gui` 제거).
+- **Java**: 공개 클래스 이름은 폼 이름이고, 파일 이름과 같아야 합니다. 처음 저장할 때 파일 이름으로 폼 이름이 정해지므로, 그 뒤에 속성 검사기에서 폼 이름을 바꾸지 마세요.
+- **gfortran**: 소스는 자유 형식 `.f90`으로 생성됩니다. 다른 백엔드와 달리 소스 아래쪽(`MIDE:TAIL:BEGIN~END`)도 디자이너가 다시 만듭니다. 핸들러는 `mide_handlers` 모듈 안의 `! MIDE:STUBS` 줄 위에 추가됩니다. **g95는 폼을 지원하지 않습니다**(필요한 Fortran 2003 기능이 없음).
+- **BCC 5.5**: 비주얼 스타일 매니페스트가 없어 컨트롤이 클래식 모양으로 보입니다. BCC 5.5 자체가 아니라 C89 엄격 모드의 gcc로 검증했습니다.
+- FPC는 `appstyles.res`(비주얼 스타일)를 `templates` 폴더에서 소스 폴더로 자동 복사합니다.
+
+## 6. 시작 화면과 정보 창
+
+IDE를 시작하면 로고와 함께 **진행 상황**(에디터 로드, 프로필 읽기, 컴파일러 찾기)이 표시됩니다. `도움말 > 정보`에서 버전, 빌드 날짜, 빌드한 컴파일러, Scintilla/Lexilla 위치, **컴파일러별 감지 결과**(● 찾음 / ○ 찾지 못함)를 볼 수 있습니다.
+
+## 7. 배포용 exe 만들기 (Python / Java)
+
+FPC, FreeBASIC, C, gfortran은 빌드(F7) 결과가 이미 exe입니다. Python과 Java는 `Ctrl+F7`(`빌드 > 배포용 exe 만들기`)로 exe를 만듭니다. 처음 한 번 안내 창이 뜨고, 결과 위치와 크기가 출력창에 표시됩니다.
+
+| | 도구 | 결과 | 크기 |
+|---|---|---|---|
+| Python | PyInstaller (없으면 `pip install pyinstaller` 자동 실행, 인터넷 필요) | 소스 폴더의 `이름.exe` **단일 파일** | 약 10~15MB (tkinter 포함) |
+| Java | `jpackage` (JDK 16 이상) | `dist\이름\이름.exe` + 런타임 **폴더** (폴더 전체를 배포) | 약 50MB (`java.desktop`만 포함) |
+
+- 소스 맨 위에 `MIDE:GUI=1`이 있으면 콘솔 창이 없는 exe로, 없으면 콘솔 exe로 만듭니다.
+- 중간 파일은 소스 폴더의 `build` 폴더에 생기며 지워도 됩니다.
+- Java에서 `java.sql` 같은 다른 모듈을 쓰면 `profiles\50-java.ini`의 `Pack` 줄에서 `--add-modules java.desktop`을 `--add-modules java.desktop,java.sql`처럼 고치세요. 명령은 프로필에서 마음대로 바꿀 수 있습니다.
+- 이 기능은 프로필의 `Pack`, `PackOut`, `PackGui`, `PackConsole`, `PackNote`, `PackDone` 항목으로 정의되어 있어 다른 컴파일러에도 추가할 수 있습니다.
+
+## 8. 현재 한계 (다음 단계)
+
+- 프로젝트 개념 없이 **현재 파일 하나**(폼이면 대응하는 소스)를 컴파일합니다.
+- 틀(GroupBox/Panel)은 안쪽 컴포넌트를 부모로 담지 않습니다. 정렬(맞춤)/같은 크기 맞추기 명령은 아직 없습니다.
+- 여러 소스 파일을 묶는 프로젝트 개념이 없습니다(C, FreeBASIC, Fortran의 다중 파일 빌드).
+- **VB.NET 생성기는 컴파일러(`vbc`)가 없는 환경에서 작성되어 컴파일 검증을 하지 못했습니다.** 오류가 나면 알려 주세요. (C#은 Mono의 `mcs`로 컴파일·실행까지 확인했습니다.)
+- BCC 5.5는 mingw gcc(C89)로 검증했고, 공용 컨트롤(`commctrl.h`)을 쓰는 코드는 BCC 5.5의 `import32.lib`에 `comctl32`가 포함된 환경을 가정합니다.
+- 이번 단계의 PowerShell 도구(OCX 정보 조회, .NET 컨트롤 찾기)와 시작 화면/정보 창은 이 환경에서 실행해 보지 못했습니다.
+- 디버거, 자동완성은 없습니다.
+
+## 9. 저장소 구조
+
+| 경로 | 내용 |
+|---|---|
+| `MultiIDE.pas` | 프로그램 진입점 |
+| `uMain.pas` | 메인 창, 에디터, 메뉴, 빌드/실행 연결 |
+| `uDesigner.pas` | 폼 디자이너(툴박스, 디자인 화면, 속성 검사기) |
+| `uCodeGen.pas` | 폼 모델 → 언어별 소스 코드 생성기 |
+| `uFormModel.pas` | 언어 중립 폼 모델(`.mfm`) |
+| `uProfile.pas` | 컴파일러 프로필 로드와 명령어 치환 |
+| `uBuild.pas` | 컴파일러를 별도 스레드에서 실행 |
+| `uSci.pas` | Scintilla 메시지/상수 정의 |
+| `uSplash.pas` | 시작 화면, 정보 창, 앱 아이콘(GDI 직접 그리기) |
+| `uIni.pas`, `uUtil.pas` | INI 파서, 파일/인코딩/경로 유틸 |
+| `profiles/` | 컴파일러 프로필(INI). 파일 하나를 추가하면 컴파일러를 늘릴 수 있습니다 |
+| `samples/` | 언어별 폼 샘플(`.mfm`)과 COBOL 콘솔 샘플 |
+| `templates/` | 생성되는 FPC 프로그램용 비주얼 스타일 리소스 |
+| `app.rc`, `app.manifest`, `app.res` | MultiIDE 자체의 매니페스트 리소스 |
+
+`app.res`와 `templates/appstyles.res`는 각각 옆의 `.rc`/`.manifest`에서 만든
+미리 컴파일된 리소스입니다. 리소스 컴파일러 없이 `build.bat`만으로 빌드할 수
+있도록 저장소에 함께 둡니다. 실행 중 생기는 `ide.ini`(컴파일러 경로 등 개인 설정),
+빌드 산출물(`obj/`, `*.exe`, `*.ppu` 등)과 Scintilla DLL은 `.gitignore`로 제외합니다.
+
+## 10. 서드파티
+
+- [Scintilla](https://www.scintilla.org/) / [Lexilla](https://www.scintilla.org/Lexilla.html)
+  — 에디터 컴포넌트. DLL은 저장소에 포함하지 않으며, 각 사이트에서 받아
+  exe 옆에 두어야 합니다.
+- 각 컴파일러(FPC, JDK, Python 등)도 포함되어 있지 않으며 별도 설치가 필요합니다.
+
+## 11. 라이선스
+
+[MIT License](LICENSE)로 배포합니다. 저작권·허가 문구를 유지하면
+자유롭게 사용·수정·재배포할 수 있습니다.
