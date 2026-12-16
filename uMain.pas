@@ -11,7 +11,7 @@ implementation
 
 uses
   Windows, SysUtils, CommCtrl, CommDlg, ShellAPI, RegExpr,
-  uSci, uUtil, uIni, uProfile, uBuild, uDebug, uFormModel, uCodeGen, uDesigner, uSplash;
+  uSci, uUtil, uIni, uProfile, uBuild, uDebug, uComplete, uFormModel, uCodeGen, uDesigner, uSplash;
 
 const
   CLS_MAIN = 'MultiIDEMainWnd';
@@ -23,13 +23,14 @@ const
   IDM_NEW = 101;  IDM_OPEN = 102;  IDM_SAVE = 103;  IDM_SAVEAS = 104;
   IDM_CLOSE = 105;  IDM_EXIT = 106;
   IDM_UNDO = 121;  IDM_REDO = 122;  IDM_CUT = 123;  IDM_COPY = 124;
-  IDM_PASTE = 125;  IDM_SELALL = 126;
+  IDM_PASTE = 125;  IDM_SELALL = 126;  IDM_AUTOC_SHOW = 127;
   IDM_BUILD = 141;  IDM_BUILDRUN = 142;  IDM_RUN = 143;  IDM_STOP = 144;
   IDM_NEXTERR = 145;
   IDM_SETEXE = 161;  IDM_RELOAD = 162;
   IDM_ABOUT = 181;
   IDM_NEWFORM = 107;  IDM_TOGGLE = 163;  IDM_PACK = 146;
   IDM_REGSVR = 164;  IDM_OCXINFO = 165;  IDM_NETTYPES = 166;
+  IDM_AUTOC_TOGGLE = 167;
   IDM_DBG_START = 151;  IDM_DBG_CONT = 152;  IDM_DBG_OVER = 153;
   IDM_DBG_IN = 154;  IDM_DBG_OUT = 155;  IDM_DBG_STOP = 156;
   IDM_DBG_BP = 157;  IDM_DBG_CLEARBP = 158;
@@ -40,6 +41,10 @@ const
   ID_TIMER_DBG = 9001;      { 디버거 응답 워치독 타이머 }
   DBG_DRAIN_MAX = 200;      { 한 번의 메시지에서 처리할 디버거 출력 줄 상한 }
   DBG_WATCH_MS = 10000;     { 이 시간 동안 응답이 없으면 출력창에 안내 }
+
+  COMP_CACHE_MS = 1000;        { 자동완성 후보 캐시 갱신 간격 }
+  COMP_MAX_CANDIDATES = 200;   { 팝업에 표시할 후보 상한 }
+  COMP_MAX_SCAN_BYTES = 2000000; { 이보다 큰 문서는 식별자 스캔 생략 (키워드만) }
 
   SS_CENTERIMAGE_ = $200;
 
@@ -135,6 +140,14 @@ var
   hMenuMain: HMENU = 0;
   PackOutPath: UnicodeString;
   BuildStartTick: QWord;
+  AutoCompleteEnabled: Boolean = True;   { 입력 중 자동 팝업 (Ctrl+Space 수동 호출은 항상 가능) }
+  CompCacheWords: TCompWords;            { 키워드 + 문서 식별자 + 폼 이름 후보 캐시 }
+  CompCacheDoc: Pointer = nil;
+  CompCachePath: UnicodeString;
+  CompCacheProf: Integer = -1;
+  CompCacheTick: QWord = 0;
+  CompCacheDocLen: Integer = -1;
+  CompCacheFormSig: UnicodeString;
 
 function S(X: Integer): Integer;
 begin
@@ -168,6 +181,7 @@ function OpenForm(const Path: UnicodeString): Integer; forward;
 procedure RefreshDebugMarkers; forward;
 procedure LaunchDebugger(const Path: UnicodeString; ProfIdx: Integer); forward;
 procedure DebugStop; forward;
+procedure InvalidateCompCache; forward;
 
 procedure LoadSettings;
 var
@@ -380,6 +394,7 @@ end;
 procedure ActivateDoc(Idx: Integer);
 begin
   if (Idx < 0) or (Idx > High(Docs)) then Exit;
+  if hSci <> 0 then Sci(hSci, SCI_AUTOCCANCEL);
   Switching := True;
   try
     SaveViewState;
@@ -820,6 +835,7 @@ var
 begin
   if (Idx < 0) or (Idx > High(Docs)) then Exit;
   if not ConfirmClose(Idx) then Exit;
+  InvalidateCompCache;
   d := Docs[Idx].SciDoc;
   if Docs[Idx].Kind = 1 then
   begin
@@ -2907,6 +2923,240 @@ begin
   end;
 end;
 
+{ ---------------------------------------------------------------- 자동완성 }
+
+procedure InvalidateCompCache;
+begin
+  CompCacheDoc := nil;
+  CompCachePath := '';
+  CompCacheProf := -1;
+  CompCacheTick := 0;
+  CompCacheDocLen := -1;
+  CompCacheFormSig := '';
+  SetLength(CompCacheWords, 0);
+end;
+
+function CompAllowHyphen(ProfIdx: Integer): Boolean;
+begin
+  Result := (ProfIdx >= 0) and (ProfIdx <= High(Profiles)) and
+    (UnicodeCompareText(UnicodeString(Profiles[ProfIdx].Lexer), 'COBOL') = 0);
+end;
+
+{ 문자열/주석 안에서는 팝업을 띄우지 않는다 (프로필 Style 규칙으로 판정) }
+function CompStyleSuppressed(ProfIdx: Integer; Pos: LRESULT): Boolean;
+var
+  st: LRESULT;
+  i: Integer;
+begin
+  Result := False;
+  if (Pos <= 0) or (ProfIdx < 0) or (ProfIdx > High(Profiles)) then Exit;
+  st := Sci(hSci, SCI_GETSTYLEAT, Pos - 1);
+  for i := 0 to High(Profiles[ProfIdx].Styles) do
+    if (Profiles[ProfIdx].Styles[i].Style = st) and
+      (Profiles[ProfIdx].Styles[i].Kind in [KIND_COMMENT, KIND_STRING]) then
+      Exit(True);
+end;
+
+{ 캐럿 앞의 입력 중인 단어(접두사)와 단어 전체를 구한다 }
+function CompCurrentWord(AllowHyphen: Boolean;
+  out Prefix, FullWord: UnicodeString; out CaretPos: LRESULT): Boolean;
+var
+  st, en, i: LRESULT;
+  c: WideChar;
+begin
+  Result := False;
+  Prefix := '';
+  FullWord := '';
+  CaretPos := Sci(hSci, SCI_GETCURRENTPOS);
+  if Sci(hSci, SCI_GETSELECTIONSTART) <> Sci(hSci, SCI_GETSELECTIONEND) then Exit;
+  st := CaretPos;
+  while (st > 0) and (CaretPos - st < 64) do
+  begin
+    c := WideChar(Sci(hSci, SCI_GETCHARAT, st - 1) and $FF);
+    if not CompIsIdentPart(c, AllowHyphen) then Break;
+    Dec(st);
+  end;
+  if st = CaretPos then
+  begin
+    { 접두사가 없어도 수동 호출(Ctrl+Space)은 가능하게 빈 접두사로 성공 처리 }
+    Result := True;
+    Exit;
+  end;
+  c := WideChar(Sci(hSci, SCI_GETCHARAT, st) and $FF);
+  if not CompIsIdentStart(c) then Exit;
+  if st > 0 then
+  begin
+    c := WideChar(Sci(hSci, SCI_GETCHARAT, st - 1) and $FF);
+    if (c >= '0') and (c <= '9') then Exit;   { 숫자 뒤에 붙은 글자는 식별자가 아님 }
+  end;
+  for i := st to CaretPos - 1 do
+    Prefix := Prefix + WideChar(Sci(hSci, SCI_GETCHARAT, i) and $FF);
+  en := CaretPos;
+  while en - st < 64 do
+  begin
+    c := WideChar(Sci(hSci, SCI_GETCHARAT, en) and $FF);
+    if not CompIsIdentPart(c, AllowHyphen) then Break;
+    Inc(en);
+  end;
+  FullWord := Prefix;
+  for i := CaretPos to en - 1 do
+    FullWord := FullWord + WideChar(Sci(hSci, SCI_GETCHARAT, i) and $FF);
+  Result := True;
+end;
+
+{ 현재 소스에 대응하는 폼 문서가 열려 있으면 컴포넌트/핸들러 이름을 후보로 모은다 }
+procedure CompFormWords(out Words: TCompWords; out Sig: UnicodeString);
+var
+  i, j, n: Integer;
+  f: TFormModel;
+  h: UnicodeString;
+  procedure AddW(const W: UnicodeString);
+  begin
+    if W = '' then Exit;
+    if n >= Length(Words) then SetLength(Words, Length(Words) * 2 + 16);
+    Words[n] := W;
+    Inc(n);
+    Sig := Sig + W + #1;
+  end;
+begin
+  SetLength(Words, 0);
+  Sig := '';
+  n := 0;
+  if (Cur < 0) or (Cur > High(Docs)) or (Docs[Cur].Path = '') then Exit;
+  for i := 0 to High(Docs) do
+    if (Docs[i].Kind = 1) and (Docs[i].Form <> nil) and
+      (UnicodeCompareText(Docs[i].CodePath, Docs[Cur].Path) = 0) then
+    begin
+      f := Docs[i].Form;
+      AddW(f.Name);
+      for j := 0 to High(f.Comps) do
+      begin
+        AddW(f.Comps[j].Name);
+        { Win32 백엔드 생성 코드는 핸들 변수 h<이름> 을 쓴다 }
+        if (f.Backend = GEN_FPC) or (f.Backend = GEN_FB) or
+          (f.Backend = GEN_C) or (f.Backend = GEN_F90) then
+          AddW('h' + f.Comps[j].Name);
+        h := f.Comps[j].Handler;
+        if (h = '') and KindHasEvent(f.Comps[j].Kind) then
+          h := f.Comps[j].Name + KindEventSuffix(f.Comps[j].Kind);
+        AddW(h);
+      end;
+      Break;
+    end;
+  SetLength(Words, n);
+  CompSortUnique(Words);
+end;
+
+{ 후보 캐시 갱신: 문서/프로필/폼이 바뀌었거나 일정 시간이 지났거나
+  문서 길이가 크게 바뀌었을 때만 다시 스캔한다 }
+procedure EnsureCompCache(AllowHyphen: Boolean;
+  const FormWords: TCompWords; const FormSig: UnicodeString);
+var
+  prof, i: Integer;
+  docLen, got: LRESULT;
+  buf: RawByteString;
+  words: TCompWords;
+begin
+  prof := Docs[Cur].Prof;
+  docLen := Sci(hSci, SCI_GETLENGTH);
+  if (CompCacheDoc = Docs[Cur].SciDoc) and (CompCacheProf = prof) and
+    (UnicodeCompareText(CompCachePath, Docs[Cur].Path) = 0) and
+    (CompCacheFormSig = FormSig) and
+    (Abs(docLen - CompCacheDocLen) <= 128) and
+    (GetTickCount64 - CompCacheTick < COMP_CACHE_MS) then
+    Exit;
+  SetLength(words, 0);
+  if (prof >= 0) and (prof <= High(Profiles)) then
+    for i := 0 to 3 do
+      if Profiles[prof].Keywords[i] <> '' then
+        words := CompMergeUnique(words,
+          CompSplitWords(UnicodeString(Profiles[prof].Keywords[i]), AllowHyphen));
+  { 폼 이름 표기를 키워드보다 우선 }
+  words := CompMergeUnique(FormWords, words);
+  if docLen <= COMP_MAX_SCAN_BYTES then
+  begin
+    SetLength(buf, docLen + 1);
+    got := Sci(hSci, SCI_GETTEXT, docLen + 1, LPARAM(PAnsiChar(buf)));
+    SetLength(buf, got);
+    words := CompMergeUnique(words, CompExtractIdentifiers(buf, AllowHyphen));
+  end;
+  CompCacheWords := words;
+  CompCacheDoc := Docs[Cur].SciDoc;
+  CompCachePath := Docs[Cur].Path;
+  CompCacheProf := prof;
+  CompCacheTick := GetTickCount64;
+  CompCacheDocLen := Integer(docLen);
+  CompCacheFormSig := FormSig;
+end;
+
+procedure ShowAutoComplete(Manual: Boolean);
+var
+  prof: Integer;
+  allowHyphen: Boolean;
+  prefix, fullWord, formSig: UnicodeString;
+  caretPos: LRESULT;
+  formWords, cand: TCompWords;
+  stops: AnsiString;
+begin
+  if Switching or (Cur < 0) or (Cur > High(Docs)) or (Docs[Cur].Kind <> 0) then Exit;
+  if GetFocus <> hSci then
+    if Manual then SetFocus(hSci) else Exit;
+  if (not Manual) and (not AutoCompleteEnabled) then Exit;
+  if (not Manual) and (Sci(hSci, SCI_AUTOCACTIVE) <> 0) then
+    Exit;   { 팝업이 떠 있으면 Scintilla가 입력에 맞춰 선택을 좁힌다 }
+  prof := Docs[Cur].Prof;
+  allowHyphen := CompAllowHyphen(prof);
+  if not CompCurrentWord(allowHyphen, prefix, fullWord, caretPos) then Exit;
+  if (not Manual) and (Length(prefix) < 2) then Exit;
+  if CompStyleSuppressed(prof, caretPos) then
+  begin
+    Sci(hSci, SCI_AUTOCCANCEL);
+    Exit;
+  end;
+  CompFormWords(formWords, formSig);
+  EnsureCompCache(allowHyphen, formWords, formSig);
+  if fullWord = '' then fullWord := prefix;
+  cand := CompFilter(CompCacheWords, prefix, fullWord, COMP_MAX_CANDIDATES);
+  if Length(cand) = 0 then
+  begin
+    Sci(hSci, SCI_AUTOCCANCEL);
+    Exit;
+  end;
+  Sci(hSci, SCI_AUTOCSETSEPARATOR, Ord(' '));
+  Sci(hSci, SCI_AUTOCSETCANCELATSTART, 1);
+  Sci(hSci, SCI_AUTOCSETCHOOSESINGLE, 0);
+  Sci(hSci, SCI_AUTOCSETIGNORECASE, 1);
+  Sci(hSci, SCI_AUTOCSETAUTOHIDE, 1);
+  Sci(hSci, SCI_AUTOCSETMAXWIDTH, 40);
+  Sci(hSci, SCI_AUTOCSETMAXHEIGHT, 12);
+  Sci(hSci, SCI_AUTOCSETDROPRESTOFWORD, 1);
+  SendStr(hSci, SCI_AUTOCSETFILLUPS, 0, '');
+  stops := ' .,;:()[]{}<>+*/%=!&|^~?@#$"''`\';
+  if not allowHyphen then stops := stops + '-';
+  SendStr(hSci, SCI_AUTOCSTOPS, 0, stops);
+  SendStr(hSci, SCI_AUTOCSHOW, Length(prefix), CompJoin(cand));
+end;
+
+procedure ToggleAutoComplete;
+begin
+  AutoCompleteEnabled := not AutoCompleteEnabled;
+  Settings.SetInt('Editor', 'AutoComplete', Ord(AutoCompleteEnabled));
+  SaveSettings;
+  if not AutoCompleteEnabled then
+    Sci(hSci, SCI_AUTOCCANCEL);
+end;
+
+procedure EditorCharAdded(Ch: Integer);
+begin
+  AutoIndent(Ch);
+  if ((Ch >= Ord('A')) and (Ch <= Ord('Z'))) or
+    ((Ch >= Ord('a')) and (Ch <= Ord('z'))) or
+    ((Ch >= Ord('0')) and (Ch <= Ord('9'))) or (Ch = Ord('_')) or
+    ((Ch = Ord('-')) and (Cur >= 0) and (Cur <= High(Docs)) and
+     CompAllowHyphen(Docs[Cur].Prof)) then
+    ShowAutoComplete(False);
+end;
+
 { ---------------------------------------------------------------- 메뉴 }
 
 procedure AddItem(M: HMENU; Id: Integer; const T: UnicodeString);
@@ -2939,6 +3189,8 @@ begin
   AddItem(m, IDM_PASTE, '붙여넣기(&P)' + #9 + 'Ctrl+V');
   AppendMenuW(m, MF_SEPARATOR, 0, nil);
   AddItem(m, IDM_SELALL, '모두 선택(&A)' + #9 + 'Ctrl+A');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
+  AddItem(m, IDM_AUTOC_SHOW, '자동완성 표시(&O)' + #9 + 'Ctrl+Space');
   AppendMenuW(mb, MF_POPUP, m, '편집(&E)');
   m := CreatePopupMenu;
   AddItem(m, IDM_BUILD, '빌드(&B)' + #9 + 'F7');
@@ -2963,6 +3215,7 @@ begin
   m := CreatePopupMenu;
   AddItem(m, IDM_SETEXE, '컴파일러 경로 지정(&P)...');
   AddItem(m, IDM_RELOAD, '프로필 다시 읽기(&L)');
+  AddItem(m, IDM_AUTOC_TOGGLE, '자동완성 자동 표시(&U)');
   AppendMenuW(m, MF_SEPARATOR, 0, nil);
   AddItem(m, IDM_REGSVR, 'OCX/DLL 등록 (regsvr32)...');
   AddItem(m, IDM_OCXINFO, 'OCX/DLL 컨트롤 정보 조회 (CLSID/ProgID)...');
@@ -2976,7 +3229,7 @@ end;
 
 procedure MakeAccel;
 var
-  a: array[0..17] of ACCEL;
+  a: array[0..18] of ACCEL;
   procedure A1(i: Integer; Virt: Byte; Key, Cmd: Word);
   begin
     a[i].fVirt := Virt or FVIRTKEY;
@@ -3002,6 +3255,7 @@ begin
   A1(15, 0, VK_F11, IDM_DBG_IN);
   A1(16, FSHIFT, VK_F11, IDM_DBG_OUT);
   A1(17, FCONTROL, Ord('B'), IDM_DBG_BP);
+  A1(18, FCONTROL, VK_SPACE, IDM_AUTOC_SHOW);
   hAccel := CreateAcceleratorTable(a[0], Length(a));
 end;
 
@@ -3040,6 +3294,7 @@ procedure ReloadProfiles;
 var
   i: Integer;
 begin
+  InvalidateCompCache;
   LoadProfiles(AppDir + 'profiles');
   FillCombo;
   for i := 0 to High(Docs) do
@@ -3101,6 +3356,8 @@ begin
     IDM_COPY: if IsForm(Cur) then DesignerCopy else Sci(hSci, SCI_COPY);
     IDM_PASTE: if IsForm(Cur) then DesignerPaste else Sci(hSci, SCI_PASTE);
     IDM_SELALL: if IsForm(Cur) then DesignerSelectAll else Sci(hSci, SCI_SELECTALL);
+    IDM_AUTOC_SHOW: ShowAutoComplete(True);
+    IDM_AUTOC_TOGGLE: ToggleAutoComplete;
     IDM_PACK: DoPack;
     IDM_BUILD, ID_BTN_BUILD: DoBuild(False);
     IDM_BUILDRUN, ID_BTN_RUN: DoBuild(True);
@@ -3235,7 +3492,7 @@ begin
             SCN_UPDATEUI: UpdateStatus;
             SCN_SAVEPOINTLEFT: if (not Switching) and (not IsForm(Cur)) then SetModified(Cur, True);
             SCN_SAVEPOINTREACHED: if (not Switching) and (not IsForm(Cur)) then SetModified(Cur, False);
-            SCN_CHARADDED: AutoIndent(hdr^.ch);
+            SCN_CHARADDED: EditorCharAdded(hdr^.ch);
             SCN_MARGINCLICK:
               if hdr^.margin = 1 then
                 ToggleBreakpoint(Integer(Sci(hSci, SCI_LINEFROMPOSITION, hdr^.position)) + 1);
@@ -3289,6 +3546,10 @@ begin
             MF_BYCOMMAND or (Ord(not DbgActive) * MF_GRAYED));
           EnableMenuItem(hMenuMain, IDM_DBG_CLEARBP,
             MF_BYCOMMAND or (Ord(Length(Breakpoints) = 0) * MF_GRAYED));
+          if AutoCompleteEnabled then
+            CheckMenuItem(hMenuMain, IDM_AUTOC_TOGGLE, MF_BYCOMMAND or MF_CHECKED)
+          else
+            CheckMenuItem(hMenuMain, IDM_AUTOC_TOGGLE, MF_BYCOMMAND or MF_UNCHECKED);
         end;
         Exit;
       end;
@@ -3432,6 +3693,7 @@ begin
 
   SplashStatus('설정과 프로필 읽는 중...', 22);
   LoadSettings;
+  AutoCompleteEnabled := Settings.GetInt('Editor', 'AutoComplete', 1) <> 0;
   OutH := S(Settings.GetInt('Window', 'OutH', 170));
   LoadProfiles(AppDir + 'profiles');
   MakeFonts;
