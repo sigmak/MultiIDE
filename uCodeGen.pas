@@ -1429,7 +1429,7 @@ begin
   end;
   if NeedListTab(M) then
   begin
-    L(s, 'typedef struct {');   /* LVCOLUMNW */
+    L(s, 'typedef struct {');   { LVCOLUMNW }
     L(s, '    UINT mask;');
     L(s, '    int fmt;');
     L(s, '    int cx;');
@@ -1442,7 +1442,7 @@ begin
     L(s, '    int cxDefault;');
     L(s, '    int cxIdeal;');
     L(s, '} MIDE_LVCOLUMNW;');
-    L(s, 'typedef struct {');   /* TCITEMW */
+    L(s, 'typedef struct {');   { TCITEMW }
     L(s, '    UINT mask;');
     L(s, '    DWORD dwState;');
     L(s, '    DWORD dwStateMask;');
@@ -1456,20 +1456,20 @@ begin
     L(s, '{');
     L(s, '    MIDE_LVCOLUMNW col;');
     L(s, '    ZeroMemory(&col, sizeof(col));');
-    L(s, '    col.mask = 1 | 2 | 4;');   /* LVCF_FMT|LVCF_WIDTH|LVCF_TEXT */
-    L(s, '    col.fmt = 0;');            /* LVCFMT_LEFT */
+    L(s, '    col.mask = 1 | 2 | 4;');   { LVCF_FMT|LVCF_WIDTH|LVCF_TEXT }
+    L(s, '    col.fmt = 0;');            { LVCFMT_LEFT }
     L(s, '    col.cx = 100;');
     L(s, '    col.pszText = (LPWSTR)txt;');
-    L(s, '    SendMessageW(h, 4193, idx, (LPARAM)&col);');   /* LVM_INSERTCOLUMNW */
+    L(s, '    SendMessageW(h, 4193, idx, (LPARAM)&col);');   { LVM_INSERTCOLUMNW }
     L(s, '}');
     L(s);
     L(s, 'static void MIDE_AddTab(HWND h, int idx, const wchar_t *txt)');
     L(s, '{');
     L(s, '    MIDE_TCITEMW it;');
     L(s, '    ZeroMemory(&it, sizeof(it));');
-    L(s, '    it.mask = 1;');            /* TCIF_TEXT */
+    L(s, '    it.mask = 1;');            { TCIF_TEXT }
     L(s, '    it.pszText = (LPWSTR)txt;');
-    L(s, '    SendMessageW(h, 4926, idx, (LPARAM)&it);');   /* TCM_INSERTITEMW */
+    L(s, '    SendMessageW(h, 4926, idx, (LPARAM)&it);');   { TCM_INSERTITEMW }
     L(s, '}');
     L(s);
   end;
@@ -1501,8 +1501,8 @@ begin
       L(s, '        ' + IntToStr(c.Left + c.Width - 16) + ', ' + IntToStr(c.Top) + ', 16, ' +
         IntToStr(CtlHeight(c)) + ', hParent, (HMENU)ID_' + c.Name + ', hi, NULL);');
       L(s, '    SendMessageW(h' + c.Name + 'UpDown, WM_SETFONT, (WPARAM)fnt, 1);');
-      L(s, '    SendMessageW(h' + c.Name + 'UpDown, 1135, 0, ' + IntToStr(mx) + ');');   /* UDM_SETRANGE32 */
-      L(s, '    SendMessageW(h' + c.Name + 'UpDown, 1137, 0, ' + IntToStr(ClampVal(c, mx)) + ');');   /* UDM_SETPOS32 */
+      L(s, '    SendMessageW(h' + c.Name + 'UpDown, 1135, 0, ' + IntToStr(mx) + ');');   { UDM_SETRANGE32 }
+      L(s, '    SendMessageW(h' + c.Name + 'UpDown, 1137, 0, ' + IntToStr(ClampVal(c, mx)) + ');');   { UDM_SETPOS32 }
     end
     else
     begin
