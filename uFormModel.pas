@@ -11,7 +11,10 @@ type
   TCompKind = (ckButton, ckLabel, ckEdit, ckMemo, ckCheckBox, ckListBox, ckComboBox,
     ckGroupBox, ckPanel,
     ckRadioButton, ckProgressBar, ckTrackBar, ckTreeView, ckListView, ckTabControl,
-    ckDateTime, ckNumeric, ckRichText, ckCustom);
+    ckDateTime, ckNumeric, ckRichText,
+    { .NET(WinForms) 전용 }
+    ckDataGridView, ckPictureBox, ckMaskedTextBox, ckCheckedListBox, ckLinkLabel, ckMonthCalendar,
+    ckCustom);
 
   TComp = record
     Kind: TCompKind;
@@ -26,11 +29,15 @@ const
   KindName: array[TCompKind] of UnicodeString =
     ('Button', 'Label', 'Edit', 'Memo', 'CheckBox', 'ListBox', 'ComboBox', 'GroupBox', 'Panel',
      'RadioButton', 'ProgressBar', 'TrackBar', 'TreeView', 'ListView', 'TabControl',
-     'DateTimePicker', 'NumericUpDown', 'RichText', 'Custom');
+     'DateTimePicker', 'NumericUpDown', 'RichText',
+     'DataGridView', 'PictureBox', 'MaskedTextBox', 'CheckedListBox', 'LinkLabel', 'MonthCalendar',
+     'Custom');
   KindDefW: array[TCompKind] of Integer =
-    (88, 80, 120, 160, 110, 120, 120, 180, 180, 110, 160, 160, 160, 240, 240, 140, 80, 200, 120);
+    (88, 80, 120, 160, 110, 120, 120, 180, 180, 110, 160, 160, 160, 240, 240, 140, 80, 200,
+     320, 120, 120, 140, 80, 220, 120);
   KindDefH: array[TCompKind] of Integer =
-    (28, 20, 24, 80, 22, 80, 24, 110, 110, 22, 22, 34, 120, 120, 150, 24, 24, 100, 60);
+    (28, 20, 24, 80, 22, 80, 24, 110, 110, 22, 22, 34, 120, 120, 150, 24, 24, 100,
+     160, 90, 24, 100, 20, 160, 60);
 
 function KindHasCaption(K: TCompKind): Boolean;
 function KindHasEvent(K: TCompKind): Boolean;
@@ -104,7 +111,8 @@ const
 
 function KindHasCaption(K: TCompKind): Boolean;
 begin
-  Result := not (K in [ckListBox, ckPanel, ckProgressBar, ckTrackBar, ckTreeView, ckDateTime, ckNumeric]);
+  Result := not (K in [ckListBox, ckPanel, ckProgressBar, ckTrackBar, ckTreeView, ckDateTime, ckNumeric,
+    ckPictureBox, ckCheckedListBox, ckMonthCalendar]);
 end;
 
 function KindHasValue(K: TCompKind): Boolean;
@@ -124,7 +132,8 @@ end;
 
 function KindEventLabel(K: TCompKind): UnicodeString;
 begin
-  if K in [ckEdit, ckMemo, ckComboBox, ckTrackBar, ckTreeView, ckListView, ckTabControl, ckNumeric, ckRichText] then
+  if K in [ckEdit, ckMemo, ckComboBox, ckTrackBar, ckTreeView, ckListView, ckTabControl, ckNumeric, ckRichText,
+    ckDataGridView, ckMaskedTextBox, ckCheckedListBox, ckMonthCalendar] then
     Result := 'OnChange'
   else
     Result := 'OnClick';
@@ -132,7 +141,8 @@ end;
 
 function KindEventSuffix(K: TCompKind): UnicodeString;
 begin
-  if K in [ckEdit, ckMemo, ckComboBox, ckTrackBar, ckTreeView, ckListView, ckTabControl, ckNumeric, ckRichText] then
+  if K in [ckEdit, ckMemo, ckComboBox, ckTrackBar, ckTreeView, ckListView, ckTabControl, ckNumeric, ckRichText,
+    ckDataGridView, ckMaskedTextBox, ckCheckedListBox, ckMonthCalendar] then
     Result := 'Change'
   else
     Result := 'Click';
@@ -210,7 +220,7 @@ begin
   FillChar(c, SizeOf(c), 0);
   c.Kind := Kind;
   c.Name := UniqueName(Kind);
-  if KindHasCaption(Kind) and (Kind in [ckButton, ckLabel, ckCheckBox, ckGroupBox, ckRadioButton, ckCustom]) then
+  if KindHasCaption(Kind) and (Kind in [ckButton, ckLabel, ckCheckBox, ckGroupBox, ckRadioButton, ckLinkLabel, ckCustom]) then
     c.Caption := c.Name
   else if Kind in [ckEdit, ckComboBox] then c.Caption := c.Name
   else c.Caption := '';
@@ -227,8 +237,9 @@ begin
   c.StyleHex := '';
   case Kind of
     ckProgressBar: c.Value := 30;
-    ckListView: c.Caption := 'Column1,Column2';
+    ckListView, ckDataGridView: c.Caption := 'Column1,Column2';
     ckTabControl: c.Caption := 'Tab1,Tab2';
+    ckMaskedTextBox: c.Caption := '0000-00-00';   { Caption = Mask }
     ckCustom:
       begin
         c.WinClass := 'STATIC';

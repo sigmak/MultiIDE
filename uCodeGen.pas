@@ -70,11 +70,18 @@ begin
   case BkOf(Backend) of
     bkFpc, bkFb, bkC, bkF90:
       Result := K in [ckButton, ckLabel, ckEdit, ckMemo, ckCheckBox, ckListBox, ckComboBox, ckGroupBox, ckPanel,
-        ckRadioButton, ckProgressBar, ckTrackBar, ckTreeView, ckDateTime, ckCustom];
+        ckRadioButton, ckProgressBar, ckTrackBar, ckTreeView, ckListView, ckTabControl, ckDateTime,
+        ckNumeric, ckRichText, ckCustom];
     bkPy:
-      Result := K <> ckDateTime;
+      Result := not (K in [ckDateTime, ckDataGridView, ckPictureBox, ckMaskedTextBox, ckCheckedListBox,
+        ckLinkLabel, ckMonthCalendar]);
+    bkJava:
+      Result := not (K in [ckDataGridView, ckPictureBox, ckMaskedTextBox, ckCheckedListBox,
+        ckLinkLabel, ckMonthCalendar]);
+    bkCs, bkVb:
+      Result := True;
   else
-    Result := True;
+    Result := True;   { 백엔드 미정: 붙여넣기를 막지 않는다 }
   end;
 end;
 
@@ -211,6 +218,15 @@ begin
     ckEdit, ckMemo: Result := 'EDIT';
     ckListBox: Result := 'LISTBOX';
     ckComboBox: Result := 'COMBOBOX';
+    ckRadioButton: Result := 'BUTTON';
+    ckProgressBar: Result := 'msctls_progress32';
+    ckTrackBar: Result := 'msctls_trackbar32';
+    ckTreeView: Result := 'SysTreeView32';
+    ckListView: Result := 'SysListView32';
+    ckTabControl: Result := 'SysTabControl32';
+    ckDateTime: Result := 'SysDateTimePick32';
+    ckNumeric: Result := 'msctls_updown32';
+    ckRichText: Result := 'RichEdit20W';
   else
     Result := 'STATIC';
   end;
@@ -233,6 +249,15 @@ begin
     ckComboBox: Result := Result + ' or WS_TABSTOP or CBS_DROPDOWN or CBS_AUTOHSCROLL or WS_VSCROLL';
     ckGroupBox: Result := Result + ' or WS_CLIPSIBLINGS or BS_GROUPBOX';
     ckPanel: Result := Result + ' or WS_CLIPSIBLINGS or SS_ETCHEDFRAME';
+    ckRadioButton: Result := Result + ' or WS_TABSTOP or BS_AUTORADIOBUTTON';
+    ckProgressBar: ;
+    ckTrackBar: Result := Result + ' or WS_TABSTOP or 1';           { TBS_AUTOTICKS }
+    ckTreeView: Result := Result + ' or WS_TABSTOP or 39';          { TVS_HASBUTTONS|HASLINES|LINESATROOT|SHOWSELALWAYS }
+    ckListView: Result := Result + ' or WS_TABSTOP or 1 or 8';      { LVS_REPORT|LVS_SHOWSELALWAYS }
+    ckTabControl: Result := Result + ' or WS_TABSTOP';
+    ckDateTime: Result := Result + ' or WS_TABSTOP';
+    ckNumeric: Result := Result + ' or 2 or 4 or 16 or 32';        { UDS_SETBUDDYINT|ALIGNRIGHT|AUTOBUDDY|ARROWKEYS }
+    ckRichText: Result := Result + ' or WS_TABSTOP or 4 or 64 or 4096 or WS_VSCROLL';  { ES_MULTILINE|AUTOVSCROLL|WANTRETURN }
   end;
 end;
 
@@ -241,11 +266,14 @@ begin
   case K of
     ckButton, ckCheckBox: Result := 'BN_CLICKED';
     ckLabel: Result := 'STN_CLICKED';
-    ckEdit, ckMemo: Result := 'EN_CHANGE';
+    ckEdit, ckMemo, ckRichText: Result := 'EN_CHANGE';
     ckListBox: Result := 'LBN_SELCHANGE';
     ckComboBox: Result := 'CBN_SELCHANGE';
     ckTrackBar: Result := '1000';          { WM_HSCROLL 을 1000 으로 전달 }
     ckTreeView: Result := '-451';          { TVN_SELCHANGEDW }
+    ckListView: Result := '-101';          { LVN_ITEMCHANGED }
+    ckTabControl: Result := '-551';        { TCN_SELCHANGE }
+    ckNumeric: Result := '-722';           { UDN_DELTAPOS }
   else
     Result := 'BN_CLICKED';
   end;
@@ -272,7 +300,11 @@ begin
     ckProgressBar: Result := 'msctls_progress32';
     ckTrackBar: Result := 'msctls_trackbar32';
     ckTreeView: Result := 'SysTreeView32';
+    ckListView: Result := 'SysListView32';
+    ckTabControl: Result := 'SysTabControl32';
     ckDateTime: Result := 'SysDateTimePick32';
+    ckNumeric: Result := 'msctls_updown32';
+    ckRichText: Result := 'RichEdit20W';
     ckCustom:
       if C.WinClass <> '' then Result := C.WinClass else Result := 'STATIC';
   else
@@ -364,6 +396,24 @@ begin
   if Result > Mx then Result := Mx;
 end;
 
+{ Win32 컨트롤의 창 텍스트: 열/탭 목록은 텍스트가 아니고, NumericUpDown 버디는 초기값 }
+function Win32Caption(const C: TComp): UnicodeString;
+begin
+  case C.Kind of
+    ckListView, ckTabControl: Result := '';
+    ckNumeric: Result := IntToStr(ClampVal(C, ClampMax(C, MaxInt)));
+  else
+    Result := C.Caption;
+  end;
+end;
+
+{ NumericUpDown 버디 Edit 스타일 (업다운 자체 스타일은 StyleOf) }
+function BuddyStyleOf(M: TFormModel; I: Integer): UnicodeString;
+begin
+  Result := 'WS_CHILD or WS_VISIBLE or WS_TABSTOP or ES_AUTOHSCROLL or 8192';   { ES_NUMBER }
+  if GroupFlag(M, I) then Result := Result + ' or WS_GROUP';
+end;
+
 function StyleOf(M: TFormModel; I: Integer): UnicodeString;
 var
   c: TComp;
@@ -375,6 +425,10 @@ begin
     ckTrackBar: Result := 'WS_CHILD or WS_VISIBLE or WS_TABSTOP or 1';           { TBS_AUTOTICKS }
     ckTreeView: Result := 'WS_CHILD or WS_VISIBLE or WS_TABSTOP or 39';          { TVS_HASBUTTONS|HASLINES|LINESATROOT|SHOWSELALWAYS }
     ckDateTime: Result := 'WS_CHILD or WS_VISIBLE or WS_TABSTOP';
+    ckListView: Result := 'WS_CHILD or WS_VISIBLE or WS_TABSTOP or 1 or 8';   { LVS_REPORT|LVS_SHOWSELALWAYS }
+    ckTabControl: Result := 'WS_CHILD or WS_VISIBLE or WS_TABSTOP';
+    ckNumeric: Result := 'WS_CHILD or WS_VISIBLE or 2 or 4 or 16 or 32';     { UDS_SETBUDDYINT|ALIGNRIGHT|AUTOBUDDY|ARROWKEYS }
+    ckRichText: Result := 'WS_CHILD or WS_VISIBLE or WS_TABSTOP or 4 or 64 or 4096 or WS_VSCROLL';  { ES_MULTILINE|AUTOVSCROLL|WANTRETURN }
     ckCustom: Result := 'WS_CHILD or WS_VISIBLE or ' + UIntToStr(CustomStyleDec(c));
   else
     Result := PasStyle(c);
@@ -384,7 +438,7 @@ end;
 
 function ExStyleOf(const C: TComp): UnicodeString;
 begin
-  if C.Kind in [ckEdit, ckMemo, ckListBox, ckTreeView] then Result := 'WS_EX_CLIENTEDGE' else Result := '0';
+  if C.Kind in [ckEdit, ckMemo, ckListBox, ckTreeView, ckListView, ckRichText, ckNumeric] then Result := 'WS_EX_CLIENTEDGE' else Result := '0';
 end;
 
 function InitMsgs(const C: TComp): TInitMsgs;
@@ -412,6 +466,10 @@ begin
         Add(1030, 0, mx);                                  { PBM_SETRANGE32 }
         Add(1026, v, 0);                                   { PBM_SETPOS }
       end;
+    ckListView:
+      Add(4150, 32, 32);                                   { LVM_SETEXTENDEDLISTVIEWSTYLE, LVS_EX_FULLROWSELECT }
+    ckRichText:
+      Add(1093, 0, 1);                                     { EM_SETEVENTMASK, ENM_CHANGE (EN_CHANGE 수신) }
     ckTrackBar:
       begin
         mx := C.MaxV;
@@ -432,7 +490,28 @@ var
 begin
   Result := False;
   for i := 0 to M.Count - 1 do
-    if M.Comps[i].Kind in [ckProgressBar, ckTrackBar, ckTreeView, ckDateTime] then Exit(True);
+    if M.Comps[i].Kind in [ckProgressBar, ckTrackBar, ckTreeView, ckListView, ckTabControl, ckDateTime, ckNumeric] then Exit(True);
+end;
+
+function HasKind(M: TFormModel; K: TCompKind): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  for i := 0 to M.Count - 1 do
+    if M.Comps[i].Kind = K then Exit(True);
+end;
+
+{ RichEdit20W 클래스는 riched20.dll 을 먼저 로드해야 한다 }
+function NeedRich(M: TFormModel): Boolean;
+begin
+  Result := HasKind(M, ckRichText);
+end;
+
+{ ListView 열 / TabControl 탭 삽입 도우미가 필요한지 }
+function NeedListTab(M: TFormModel): Boolean;
+begin
+  Result := HasKind(M, ckListView) or HasKind(M, ckTabControl);
 end;
 
 function NeedAtl(M: TFormModel): Boolean;
@@ -468,10 +547,10 @@ end;
 function PasHead(M: TFormModel): UnicodeString;
 var
   s: UnicodeString;
-  i, id, h, k: Integer;
+  i, id, h, k, j, mx: Integer;
   c: TComp;
   ex: UnicodeString;
-  libs: TStrArr;
+  libs, cols: TStrArr;
   im: TInitMsgs;
 begin
   s := '';
@@ -484,7 +563,11 @@ begin
   L(s, 'var');
   L(s, '  hForm: HWND;');
   for i := 0 to M.Count - 1 do
+  begin
     L(s, '  h' + M.Comps[i].Name + ': HWND;');
+    if M.Comps[i].Kind = ckNumeric then
+      L(s, '  h' + M.Comps[i].Name + 'UpDown: HWND;   { NumericUpDown 업다운 (h' + M.Comps[i].Name + ' 은 버디 Edit) }');
+  end;
   L(s);
   for i := 0 to M.Count - 1 do
     if M.Comps[i].Handler <> '' then
@@ -535,6 +618,47 @@ begin
     L(s, 'end;');
     L(s);
   end;
+  if NeedListTab(M) then
+  begin
+    L(s, '{$PACKRECORDS C}');
+    L(s, 'type');
+    L(s, '  TMIDE_LvColumn = record   { LVCOLUMNW }');
+    L(s, '    mask: UINT;');
+    L(s, '    fmt, cx: Integer;');
+    L(s, '    pszText: PWideChar;');
+    L(s, '    cchTextMax, iSubItem, iImage, iOrder, cxMin, cxDefault, cxIdeal: Integer;');
+    L(s, '  end;');
+    L(s, '  TMIDE_TcItem = record     { TCITEMW }');
+    L(s, '    mask, dwState, dwStateMask: UINT;');
+    L(s, '    pszText: PWideChar;');
+    L(s, '    cchTextMax, iImage: Integer;');
+    L(s, '    lParam: LPARAM;');
+    L(s, '  end;');
+    L(s, '{$PACKRECORDS DEFAULT}');
+    L(s);
+    L(s, 'procedure MIDE_AddLvColumn(h: HWND; Idx: Integer; const Txt: UnicodeString);');
+    L(s, 'var');
+    L(s, '  col: TMIDE_LvColumn;');
+    L(s, 'begin');
+    L(s, '  FillChar(col, SizeOf(col), 0);');
+    L(s, '  col.mask := 1 or 2 or 4;   { LVCF_FMT|LVCF_WIDTH|LVCF_TEXT }');
+    L(s, '  col.fmt := 0;              { LVCFMT_LEFT }');
+    L(s, '  col.cx := 100;');
+    L(s, '  col.pszText := PWideChar(Txt);');
+    L(s, '  SendMessageW(h, 4193, WPARAM(Idx), LPARAM(@col));   { LVM_INSERTCOLUMNW }');
+    L(s, 'end;');
+    L(s);
+    L(s, 'procedure MIDE_AddTab(h: HWND; Idx: Integer; const Txt: UnicodeString);');
+    L(s, 'var');
+    L(s, '  it: TMIDE_TcItem;');
+    L(s, 'begin');
+    L(s, '  FillChar(it, SizeOf(it), 0);');
+    L(s, '  it.mask := 1;              { TCIF_TEXT }');
+    L(s, '  it.pszText := PWideChar(Txt);');
+    L(s, '  SendMessageW(h, 4926, WPARAM(Idx), LPARAM(@it));   { TCM_INSERTITEMW }');
+    L(s, 'end;');
+    L(s);
+  end;
   L(s, 'procedure CreateControls(hParent: HWND);');
   L(s, 'var');
   L(s, '  fnt: HGDIOBJ;');
@@ -543,6 +667,7 @@ begin
   libs := LibList(M);
   for i := 0 to High(libs) do
     L(s, '  LoadLibraryW(' + PasStr(libs[i]) + ');');
+  if NeedRich(M) then L(s, '  LoadLibraryW(''riched20.dll'');   { RichEdit20W 클래스 등록 }');
   if NeedAtl(M) then L(s, '  MIDE_InitAtl;');
   for i := 0 to M.Count - 1 do
   begin
@@ -551,15 +676,43 @@ begin
     h := c.Height;
     if c.Kind = ckComboBox then h := h + 120;       { 드롭다운 목록 높이 포함 }
     ex := ExStyleOf(c);
-    L(s, '  h' + c.Name + ' := CreateWindowExW(' + ex + ', ' + PasStr(ClassOf(c)) + ', ' +
-      PasStr(c.Caption) + ', ' + StyleOf(M, i) + ',');
-    L(s, '    ' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' + IntToStr(c.Width) + ', ' +
-      IntToStr(h) + ', hParent, HMENU(PtrUInt(ID_' + c.Name + ')), HInstance, nil);');
-    L(s, '  SendMessageW(h' + c.Name + ', WM_SETFONT, WPARAM(fnt), 1);');
-    im := InitMsgs(c);
-    for k := 0 to High(im) do
-      L(s, '  SendMessageW(h' + c.Name + ', ' + IntToStr(im[k].Msg) + ', ' + IntToStr(im[k].W) + ', ' +
-        IntToStr(im[k].L) + ');');
+    if c.Kind = ckNumeric then
+    begin
+      { 버디 Edit 를 먼저 만들고, UDS_AUTOBUDDY 업다운이 바로 뒤에서 붙는다 }
+      mx := ClampMax(c, MaxInt);
+      L(s, '  h' + c.Name + ' := CreateWindowExW(' + ex + ', ''EDIT'', ' + PasStr(Win32Caption(c)) + ', ' +
+        BuddyStyleOf(M, i) + ',');
+      L(s, '    ' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' + IntToStr(c.Width) + ', ' +
+        IntToStr(h) + ', hParent, HMENU(0), HInstance, nil);');
+      L(s, '  SendMessageW(h' + c.Name + ', WM_SETFONT, WPARAM(fnt), 1);');
+      L(s, '  h' + c.Name + 'UpDown := CreateWindowExW(0, ' + PasStr(ClassOf(c)) + ', '''', ' + StyleOf(M, i) + ',');
+      L(s, '    ' + IntToStr(c.Left + c.Width - 16) + ', ' + IntToStr(c.Top) + ', 16, ' +
+        IntToStr(h) + ', hParent, HMENU(PtrUInt(ID_' + c.Name + ')), HInstance, nil);');
+      L(s, '  SendMessageW(h' + c.Name + 'UpDown, WM_SETFONT, WPARAM(fnt), 1);');
+      L(s, '  SendMessageW(h' + c.Name + 'UpDown, 1135, 0, ' + IntToStr(mx) + ');   { UDM_SETRANGE32 }');
+      L(s, '  SendMessageW(h' + c.Name + 'UpDown, 1137, 0, ' + IntToStr(ClampVal(c, mx)) + ');   { UDM_SETPOS32 }');
+    end
+    else
+    begin
+      L(s, '  h' + c.Name + ' := CreateWindowExW(' + ex + ', ' + PasStr(ClassOf(c)) + ', ' +
+        PasStr(Win32Caption(c)) + ', ' + StyleOf(M, i) + ',');
+      L(s, '    ' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' + IntToStr(c.Width) + ', ' +
+        IntToStr(h) + ', hParent, HMENU(PtrUInt(ID_' + c.Name + ')), HInstance, nil);');
+      L(s, '  SendMessageW(h' + c.Name + ', WM_SETFONT, WPARAM(fnt), 1);');
+      im := InitMsgs(c);
+      for k := 0 to High(im) do
+        L(s, '  SendMessageW(h' + c.Name + ', ' + IntToStr(im[k].Msg) + ', ' + IntToStr(im[k].W) + ', ' +
+          IntToStr(im[k].L) + ');');
+      if c.Kind in [ckListView, ckTabControl] then
+      begin
+        cols := SplitCommas(c.Caption);
+        for j := 0 to High(cols) do
+          if c.Kind = ckListView then
+            L(s, '  MIDE_AddLvColumn(h' + c.Name + ', ' + IntToStr(j) + ', ' + PasStr(cols[j]) + ');')
+          else
+            L(s, '  MIDE_AddTab(h' + c.Name + ', ' + IntToStr(j) + ', ' + PasStr(cols[j]) + ');');
+      end;
+    end;
     if id < 0 then L(s);
   end;
   L(s, 'end;');
@@ -842,6 +995,8 @@ begin
           else
             L(s, c.Name + ' = tk.Frame(root)');
         end;
+      ckDataGridView, ckPictureBox, ckMaskedTextBox, ckCheckedListBox, ckLinkLabel, ckMonthCalendar:
+        L(s, c.Name + ' = tk.Frame(root)');   { .NET 전용: KindSupported 에서 차단됨 }
       ckGroupBox:
         L(s, c.Name + ' = tk.LabelFrame(root, text=' + PyStr(c.Caption) + ')');
       ckPanel:
@@ -939,10 +1094,13 @@ end;
 function NumNotify(K: TCompKind): Integer;
 begin
   case K of
-    ckEdit, ckMemo: Result := 768;       { EN_CHANGE }
+    ckEdit, ckMemo, ckRichText: Result := 768;   { EN_CHANGE }
     ckListBox, ckComboBox: Result := 1;  { LBN_SELCHANGE / CBN_SELCHANGE }
     ckTrackBar: Result := 1000;          { WM_HSCROLL }
     ckTreeView: Result := -451;          { TVN_SELCHANGEDW }
+    ckListView: Result := -101;          { LVN_ITEMCHANGED }
+    ckTabControl: Result := -551;        { TCN_SELCHANGE }
+    ckNumeric: Result := -722;           { UDN_DELTAPOS }
   else
     Result := 0;                         { BN_CLICKED / STN_CLICKED }
   end;
@@ -950,7 +1108,7 @@ end;
 
 function ExStyleName(K: TCompKind): UnicodeString;
 begin
-  if K in [ckEdit, ckMemo, ckListBox] then Result := 'WS_EX_CLIENTEDGE' else Result := '0';
+  if K in [ckEdit, ckMemo, ckListBox, ckTreeView, ckListView, ckRichText, ckNumeric] then Result := 'WS_EX_CLIENTEDGE' else Result := '0';
 end;
 
 function CtlHeight(const C: TComp): Integer;
@@ -967,9 +1125,9 @@ const
 function FbHead(M: TFormModel): UnicodeString;
 var
   s: UnicodeString;
-  i, k: Integer;
+  i, k, j, mx: Integer;
   c: TComp;
-  libs: TStrArr;
+  libs, cols: TStrArr;
   im: TInitMsgs;
 begin
   s := '';
@@ -979,7 +1137,11 @@ begin
     L(s, 'const ID_' + M.Comps[i].Name + ' = ' + IntToStr(101 + i));
   L(s, 'dim shared hForm as HWND');
   for i := 0 to M.Count - 1 do
+  begin
     L(s, 'dim shared h' + M.Comps[i].Name + ' as HWND');
+    if M.Comps[i].Kind = ckNumeric then
+      L(s, 'dim shared h' + M.Comps[i].Name + 'UpDown as HWND');
+  end;
   L(s, 'dim shared MIDE_ClassName as wstring * 64 = "' + M.Name + 'Class"');
   L(s);
   for i := 0 to M.Count - 1 do
@@ -1013,24 +1175,107 @@ begin
     L(s, 'end sub');
     L(s);
   end;
+  if NeedListTab(M) then
+  begin
+    L(s, 'type MIDE_LVCOLUMN');   { LVCOLUMNW }
+    L(s, '    mask as UINT');
+    L(s, '    fmt as long');
+    L(s, '    cx as long');
+    L(s, '    pszText as wstring ptr');
+    L(s, '    cchTextMax as long');
+    L(s, '    iSubItem as long');
+    L(s, '    iImage as long');
+    L(s, '    iOrder as long');
+    L(s, '    cxMin as long');
+    L(s, '    cxDefault as long');
+    L(s, '    cxIdeal as long');
+    L(s, 'end type');
+    L(s, 'type MIDE_TCITEM');     { TCITEMW }
+    L(s, '    mask as UINT');
+    L(s, '    dwState as UINT');
+    L(s, '    dwStateMask as UINT');
+    L(s, '    pszText as wstring ptr');
+    L(s, '    cchTextMax as long');
+    L(s, '    iImage as long');
+    L(s, '    lParam as LPARAM');
+    L(s, 'end type');
+    L(s);
+    L(s, 'sub MIDE_AddLvColumn(byval h as HWND, byval idx as long, byval txt as wstring ptr)');
+    L(s, '    dim col as MIDE_LVCOLUMN');
+    L(s, '    col.mask = 7');       { LVCF_FMT|LVCF_WIDTH|LVCF_TEXT }
+    L(s, '    col.fmt = 0');        { LVCFMT_LEFT }
+    L(s, '    col.cx = 100');
+    L(s, '    col.pszText = txt');
+    L(s, '    col.cchTextMax = 0');
+    L(s, '    col.iSubItem = 0');
+    L(s, '    col.iImage = 0');
+    L(s, '    col.iOrder = 0');
+    L(s, '    col.cxMin = 0');
+    L(s, '    col.cxDefault = 0');
+    L(s, '    col.cxIdeal = 0');
+    L(s, '    SendMessageW(h, 4193, idx, cast(LPARAM, @col))');   { LVM_INSERTCOLUMNW }
+    L(s, 'end sub');
+    L(s);
+    L(s, 'sub MIDE_AddTab(byval h as HWND, byval idx as long, byval txt as wstring ptr)');
+    L(s, '    dim it as MIDE_TCITEM');
+    L(s, '    it.mask = 1');        { TCIF_TEXT }
+    L(s, '    it.dwState = 0');
+    L(s, '    it.dwStateMask = 0');
+    L(s, '    it.pszText = txt');
+    L(s, '    it.cchTextMax = 0');
+    L(s, '    it.iImage = 0');
+    L(s, '    it.lParam = 0');
+    L(s, '    SendMessageW(h, 4926, idx, cast(LPARAM, @it))');   { TCM_INSERTITEMW }
+    L(s, 'end sub');
+    L(s);
+  end;
   L(s, 'sub CreateControls(byval hParent as HWND)');
   L(s, '    dim fnt as HGDIOBJ = GetStockObject(DEFAULT_GUI_FONT)');
   libs := LibList(M);
   for i := 0 to High(libs) do
     L(s, '    LoadLibraryW(' + FbStr(libs[i]) + ')');
+  if NeedRich(M) then L(s, '    LoadLibraryW(' + FbStr('riched20.dll') + ')');
   if NeedAtl(M) then L(s, '    MIDE_InitAtl()');
   for i := 0 to M.Count - 1 do
   begin
     c := M.Comps[i];
-    L(s, '    h' + c.Name + ' = CreateWindowExW(' + ExStyleOf(c) + ', ' + FbStr(ClassOf(c)) + ', ' +
-      FbStr(c.Caption) + ', ' + StyleOf(M, i) + ', ' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' +
-      IntToStr(c.Width) + ', ' + IntToStr(CtlHeight(c)) + ', hParent, cast(HMENU, ID_' + c.Name +
-      '), GetModuleHandle(NULL), NULL)');
-    L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, cast(WPARAM, fnt), 1)');
-    im := InitMsgs(c);
-    for k := 0 to High(im) do
-      L(s, '    SendMessageW(h' + c.Name + ', ' + IntToStr(im[k].Msg) + ', ' + IntToStr(im[k].W) + ', ' +
-        IntToStr(im[k].L) + ')');
+    if c.Kind = ckNumeric then
+    begin
+      mx := ClampMax(c, MaxInt);
+      L(s, '    h' + c.Name + ' = CreateWindowExW(' + ExStyleOf(c) + ', ' + FbStr('EDIT') + ', ' +
+        FbStr(Win32Caption(c)) + ', ' + BuddyStyleOf(M, i) + ', ' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' +
+        IntToStr(c.Width) + ', ' + IntToStr(CtlHeight(c)) + ', hParent, cast(HMENU, 0)' +
+        ', GetModuleHandle(NULL), NULL)');
+      L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, cast(WPARAM, fnt), 1)');
+      L(s, '    h' + c.Name + 'UpDown = CreateWindowExW(0, ' + FbStr(ClassOf(c)) + ', ' + FbStr('') + ', ' +
+        StyleOf(M, i) + ', ' + IntToStr(c.Left + c.Width - 16) + ', ' + IntToStr(c.Top) + ', 16, ' +
+        IntToStr(CtlHeight(c)) + ', hParent, cast(HMENU, ID_' + c.Name +
+        '), GetModuleHandle(NULL), NULL)');
+      L(s, '    SendMessageW(h' + c.Name + 'UpDown, WM_SETFONT, cast(WPARAM, fnt), 1)');
+      L(s, '    SendMessageW(h' + c.Name + 'UpDown, 1135, 0, ' + IntToStr(mx) + ')');   { UDM_SETRANGE32 }
+      L(s, '    SendMessageW(h' + c.Name + 'UpDown, 1137, 0, ' + IntToStr(ClampVal(c, mx)) + ')');   { UDM_SETPOS32 }
+    end
+    else
+    begin
+      L(s, '    h' + c.Name + ' = CreateWindowExW(' + ExStyleOf(c) + ', ' + FbStr(ClassOf(c)) + ', ' +
+        FbStr(Win32Caption(c)) + ', ' + StyleOf(M, i) + ', ' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' +
+        IntToStr(c.Width) + ', ' + IntToStr(CtlHeight(c)) + ', hParent, cast(HMENU, ID_' + c.Name +
+        '), GetModuleHandle(NULL), NULL)');
+      L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, cast(WPARAM, fnt), 1)');
+      im := InitMsgs(c);
+      for k := 0 to High(im) do
+        L(s, '    SendMessageW(h' + c.Name + ', ' + IntToStr(im[k].Msg) + ', ' + IntToStr(im[k].W) + ', ' +
+          IntToStr(im[k].L) + ')');
+      if c.Kind in [ckListView, ckTabControl] then
+      begin
+        cols := SplitCommas(c.Caption);
+        for j := 0 to High(cols) do
+          if c.Kind = ckListView then
+            L(s, '    MIDE_AddLvColumn(h' + c.Name + ', ' + IntToStr(j) + ', ' + FbStr(cols[j]) + ')')
+          else
+            L(s, '    MIDE_AddTab(h' + c.Name + ', ' + IntToStr(j) + ', ' + FbStr(cols[j]) + ')');
+      end;
+    end;
   end;
   L(s, 'end sub');
   L(s);
@@ -1133,9 +1378,9 @@ end;
 function CHead(M: TFormModel): UnicodeString;
 var
   s: UnicodeString;
-  i, k: Integer;
+  i, k, j, mx: Integer;
   c: TComp;
-  libs: TStrArr;
+  libs, cols: TStrArr;
   im: TInitMsgs;
 begin
   s := '';
@@ -1146,7 +1391,11 @@ begin
   L(s);
   L(s, 'static HWND hForm;');
   for i := 0 to M.Count - 1 do
+  begin
     L(s, 'static HWND h' + M.Comps[i].Name + ';');
+    if M.Comps[i].Kind = ckNumeric then
+      L(s, 'static HWND h' + M.Comps[i].Name + 'UpDown;');
+  end;
   L(s);
   for i := 0 to M.Count - 1 do
     if M.Comps[i].Handler <> '' then
@@ -1178,6 +1427,52 @@ begin
     L(s, '}');
     L(s);
   end;
+  if NeedListTab(M) then
+  begin
+    L(s, 'typedef struct {');   /* LVCOLUMNW */
+    L(s, '    UINT mask;');
+    L(s, '    int fmt;');
+    L(s, '    int cx;');
+    L(s, '    LPWSTR pszText;');
+    L(s, '    int cchTextMax;');
+    L(s, '    int iSubItem;');
+    L(s, '    int iImage;');
+    L(s, '    int iOrder;');
+    L(s, '    int cxMin;');
+    L(s, '    int cxDefault;');
+    L(s, '    int cxIdeal;');
+    L(s, '} MIDE_LVCOLUMNW;');
+    L(s, 'typedef struct {');   /* TCITEMW */
+    L(s, '    UINT mask;');
+    L(s, '    DWORD dwState;');
+    L(s, '    DWORD dwStateMask;');
+    L(s, '    LPWSTR pszText;');
+    L(s, '    int cchTextMax;');
+    L(s, '    int iImage;');
+    L(s, '    LPARAM lParam;');
+    L(s, '} MIDE_TCITEMW;');
+    L(s);
+    L(s, 'static void MIDE_AddLvColumn(HWND h, int idx, const wchar_t *txt)');
+    L(s, '{');
+    L(s, '    MIDE_LVCOLUMNW col;');
+    L(s, '    ZeroMemory(&col, sizeof(col));');
+    L(s, '    col.mask = 1 | 2 | 4;');   /* LVCF_FMT|LVCF_WIDTH|LVCF_TEXT */
+    L(s, '    col.fmt = 0;');            /* LVCFMT_LEFT */
+    L(s, '    col.cx = 100;');
+    L(s, '    col.pszText = (LPWSTR)txt;');
+    L(s, '    SendMessageW(h, 4193, idx, (LPARAM)&col);');   /* LVM_INSERTCOLUMNW */
+    L(s, '}');
+    L(s);
+    L(s, 'static void MIDE_AddTab(HWND h, int idx, const wchar_t *txt)');
+    L(s, '{');
+    L(s, '    MIDE_TCITEMW it;');
+    L(s, '    ZeroMemory(&it, sizeof(it));');
+    L(s, '    it.mask = 1;');            /* TCIF_TEXT */
+    L(s, '    it.pszText = (LPWSTR)txt;');
+    L(s, '    SendMessageW(h, 4926, idx, (LPARAM)&it);');   /* TCM_INSERTITEMW */
+    L(s, '}');
+    L(s);
+  end;
   L(s, 'static void CreateControls(HWND hParent)');
   L(s, '{');
   L(s, '    HGDIOBJ fnt;');
@@ -1187,20 +1482,50 @@ begin
   libs := LibList(M);
   for i := 0 to High(libs) do
     L(s, '    LoadLibraryW(' + CWide(libs[i]) + ');');
+  if NeedRich(M) then L(s, '    LoadLibraryW(' + CWide('riched20.dll') + ');');
   if NeedAtl(M) then L(s, '    MIDE_InitAtl();');
   for i := 0 to M.Count - 1 do
   begin
     c := M.Comps[i];
-    L(s, '    h' + c.Name + ' = CreateWindowExW(' + ExStyleOf(c) + ', ' + CWide(ClassOf(c)) + ', ' +
-      CWide(c.Caption) + ',');
-    L(s, '        ' + StringReplace(StyleOf(M, i), ' or ', ' | ', [rfReplaceAll]) + ',');
-    L(s, '        ' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' + IntToStr(c.Width) + ', ' +
-      IntToStr(CtlHeight(c)) + ', hParent, (HMENU)ID_' + c.Name + ', hi, NULL);');
-    L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, (WPARAM)fnt, 1);');
-    im := InitMsgs(c);
-    for k := 0 to High(im) do
-      L(s, '    SendMessageW(h' + c.Name + ', ' + IntToStr(im[k].Msg) + ', ' + IntToStr(im[k].W) + ', ' +
-        IntToStr(im[k].L) + ');');
+    if c.Kind = ckNumeric then
+    begin
+      mx := ClampMax(c, MaxInt);
+      L(s, '    h' + c.Name + ' = CreateWindowExW(' + ExStyleOf(c) + ', ' + CWide('EDIT') + ', ' +
+        CWide(Win32Caption(c)) + ',');
+      L(s, '        ' + StringReplace(BuddyStyleOf(M, i), ' or ', ' | ', [rfReplaceAll]) + ',');
+      L(s, '        ' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' + IntToStr(c.Width) + ', ' +
+        IntToStr(CtlHeight(c)) + ', hParent, (HMENU)0, hi, NULL);');
+      L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, (WPARAM)fnt, 1);');
+      L(s, '    h' + c.Name + 'UpDown = CreateWindowExW(0, ' + CWide(ClassOf(c)) + ', ' + CWide('') + ',');
+      L(s, '        ' + StringReplace(StyleOf(M, i), ' or ', ' | ', [rfReplaceAll]) + ',');
+      L(s, '        ' + IntToStr(c.Left + c.Width - 16) + ', ' + IntToStr(c.Top) + ', 16, ' +
+        IntToStr(CtlHeight(c)) + ', hParent, (HMENU)ID_' + c.Name + ', hi, NULL);');
+      L(s, '    SendMessageW(h' + c.Name + 'UpDown, WM_SETFONT, (WPARAM)fnt, 1);');
+      L(s, '    SendMessageW(h' + c.Name + 'UpDown, 1135, 0, ' + IntToStr(mx) + ');');   /* UDM_SETRANGE32 */
+      L(s, '    SendMessageW(h' + c.Name + 'UpDown, 1137, 0, ' + IntToStr(ClampVal(c, mx)) + ');');   /* UDM_SETPOS32 */
+    end
+    else
+    begin
+      L(s, '    h' + c.Name + ' = CreateWindowExW(' + ExStyleOf(c) + ', ' + CWide(ClassOf(c)) + ', ' +
+        CWide(Win32Caption(c)) + ',');
+      L(s, '        ' + StringReplace(StyleOf(M, i), ' or ', ' | ', [rfReplaceAll]) + ',');
+      L(s, '        ' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' + IntToStr(c.Width) + ', ' +
+        IntToStr(CtlHeight(c)) + ', hParent, (HMENU)ID_' + c.Name + ', hi, NULL);');
+      L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, (WPARAM)fnt, 1);');
+      im := InitMsgs(c);
+      for k := 0 to High(im) do
+        L(s, '    SendMessageW(h' + c.Name + ', ' + IntToStr(im[k].Msg) + ', ' + IntToStr(im[k].W) + ', ' +
+          IntToStr(im[k].L) + ');');
+      if c.Kind in [ckListView, ckTabControl] then
+      begin
+        cols := SplitCommas(c.Caption);
+        for j := 0 to High(cols) do
+          if c.Kind = ckListView then
+            L(s, '    MIDE_AddLvColumn(h' + c.Name + ', ' + IntToStr(j) + ', ' + CWide(cols[j]) + ');')
+          else
+            L(s, '    MIDE_AddTab(h' + c.Name + ', ' + IntToStr(j) + ', ' + CWide(cols[j]) + ');');
+      end;
+    end;
   end;
   L(s, '}');
   L(s);
@@ -1385,6 +1710,20 @@ begin
   L(s, '    integer(c_intptr_t) :: idFrom');
   L(s, '    integer(c_int) :: code');
   L(s, '  end type NMHDR_T');
+  if NeedListTab(M) then
+  begin
+    L(s, '  type, bind(C) :: MIDE_LVCOLUMN');   { LVCOLUMNW }
+    L(s, '    integer(c_int) :: mask, fmt, cx');
+    L(s, '    type(c_ptr) :: pszText');
+    L(s, '    integer(c_int) :: cchTextMax, iSubItem, iImage, iOrder, cxMin, cxDefault, cxIdeal');
+    L(s, '  end type MIDE_LVCOLUMN');
+    L(s, '  type, bind(C) :: MIDE_TCITEM');     { TCITEMW }
+    L(s, '    integer(c_int) :: mask, dwState, dwStateMask');
+    L(s, '    type(c_ptr) :: pszText');
+    L(s, '    integer(c_int) :: cchTextMax, iImage');
+    L(s, '    integer(c_intptr_t) :: lParam');
+    L(s, '  end type MIDE_TCITEM');
+  end;
   L(s);
   L(s, '  interface');
   L(s, '    function GetModuleHandleW(name) bind(C, name=''GetModuleHandleW'')');
@@ -1546,6 +1885,43 @@ begin
   L(s, '    integer(c_int) :: r');
   L(s, '    r = MessageBoxA(c_null_ptr, trim(text) // c_null_char, trim(caption) // c_null_char, 0_c_int)');
   L(s, '  end subroutine MsgBox');
+  if NeedListTab(M) then
+  begin
+    L(s);
+    L(s, '  subroutine MIDE_AddLvColumn(h, idx, txt)');
+    L(s, '    type(c_ptr), intent(in) :: h, txt');
+    L(s, '    integer(c_int), intent(in) :: idx');
+    L(s, '    type(MIDE_LVCOLUMN), target :: col');
+    L(s, '    integer(c_intptr_t) :: r');
+    L(s, '    col%mask = 7_c_int');       { LVCF_FMT|LVCF_WIDTH|LVCF_TEXT }
+    L(s, '    col%fmt = 0_c_int');        { LVCFMT_LEFT }
+    L(s, '    col%cx = 100_c_int');
+    L(s, '    col%pszText = txt');
+    L(s, '    col%cchTextMax = 0_c_int');
+    L(s, '    col%iSubItem = 0_c_int');
+    L(s, '    col%iImage = 0_c_int');
+    L(s, '    col%iOrder = 0_c_int');
+    L(s, '    col%cxMin = 0_c_int');
+    L(s, '    col%cxDefault = 0_c_int');
+    L(s, '    col%cxIdeal = 0_c_int');
+    L(s, '    r = SendMessageW(h, 4193_c_int, int(idx, c_intptr_t), transfer(c_loc(col), 0_c_intptr_t))');   { LVM_INSERTCOLUMNW }
+    L(s, '  end subroutine MIDE_AddLvColumn');
+    L(s);
+    L(s, '  subroutine MIDE_AddTab(h, idx, txt)');
+    L(s, '    type(c_ptr), intent(in) :: h, txt');
+    L(s, '    integer(c_int), intent(in) :: idx');
+    L(s, '    type(MIDE_TCITEM), target :: it');
+    L(s, '    integer(c_intptr_t) :: r');
+    L(s, '    it%mask = 1_c_int');        { TCIF_TEXT }
+    L(s, '    it%dwState = 0_c_int');
+    L(s, '    it%dwStateMask = 0_c_int');
+    L(s, '    it%pszText = txt');
+    L(s, '    it%cchTextMax = 0_c_int');
+    L(s, '    it%iImage = 0_c_int');
+    L(s, '    it%lParam = 0_c_intptr_t');
+    L(s, '    r = SendMessageW(h, 4926_c_int, int(idx, c_intptr_t), transfer(c_loc(it), 0_c_intptr_t))');   { TCM_INSERTITEMW }
+    L(s, '  end subroutine MIDE_AddTab');
+  end;
   L(s, 'end module mide_win32');
   L(s);
   L(s, 'module mide_form_state');
@@ -1556,7 +1932,11 @@ begin
     L(s, '  integer(c_int), parameter :: ID_' + M.Comps[i].Name + ' = ' + IntToStr(101 + i));
   L(s, '  type(c_ptr), save :: hForm = c_null_ptr');
   for i := 0 to M.Count - 1 do
+  begin
     L(s, '  type(c_ptr), save :: h' + M.Comps[i].Name + ' = c_null_ptr');
+    if M.Comps[i].Kind = ckNumeric then
+      L(s, '  type(c_ptr), save :: h' + M.Comps[i].Name + 'UpDown = c_null_ptr');
+  end;
   L(s, 'end module mide_form_state');
   L(s, '! ' + TOK_HE);
   Result := s;
@@ -1564,10 +1944,10 @@ end;
 
 function F90Tail(M: TFormModel): UnicodeString;
 var
-  s, exs: UnicodeString;
-  i, k, ci: Integer;
+  s, exs, sty: UnicodeString;
+  i, k, j, ci, ei, mx: Integer;
   c: TComp;
-  clsList, libs: TStrArr;
+  clsList, libs, cols: TStrArr;
   im: TInitMsgs;
 begin
   s := '';
@@ -1586,15 +1966,32 @@ begin
       SetLength(clsList, Length(clsList) + 1);
       clsList[High(clsList)] := ClassOf(M.Comps[i]);
     end;
+  if HasKind(M, ckNumeric) and (ClsIndex(clsList, 'EDIT') < 0) then
+  begin
+    SetLength(clsList, Length(clsList) + 1);
+    clsList[High(clsList)] := 'EDIT';   { NumericUpDown 버디 }
+  end;
   for k := 0 to High(clsList) do
     s := s + F90Arr('cls_' + IntToStr(k), clsList[k]);
   libs := LibList(M);
   for k := 0 to High(libs) do
     s := s + F90Arr('lib_' + IntToStr(k), libs[k]);
+  if NeedRich(M) then s := s + F90Arr('lib_RICHEDIT', 'riched20.dll');
   s := s + F90Arr('cls_FORM', M.Name + 'Class');
   s := s + F90Arr('cap_FORM', M.Caption);
   for i := 0 to M.Count - 1 do
-    s := s + F90Arr('cap_' + M.Comps[i].Name, M.Comps[i].Caption);
+  begin
+    s := s + F90Arr('cap_' + M.Comps[i].Name, Win32Caption(M.Comps[i]));
+    if M.Comps[i].Kind in [ckListView, ckTabControl] then
+    begin
+      cols := SplitCommas(M.Comps[i].Caption);
+      for j := 0 to High(cols) do
+        if M.Comps[i].Kind = ckListView then
+          s := s + F90Arr('col_' + M.Comps[i].Name + '_' + IntToStr(j + 1), cols[j])
+        else
+          s := s + F90Arr('tab_' + M.Comps[i].Name + '_' + IntToStr(j + 1), cols[j]);
+    end;
+  end;
   L(s);
   L(s, 'contains');
   L(s);
@@ -1607,21 +2004,58 @@ begin
   L(s, '    hl = c_null_ptr');
   for k := 0 to High(libs) do
     L(s, '    hl = LoadLibraryW(c_loc(lib_' + IntToStr(k) + '))');
+  if NeedRich(M) then L(s, '    hl = LoadLibraryW(c_loc(lib_RICHEDIT))');
   for i := 0 to M.Count - 1 do
   begin
     c := M.Comps[i];
     ci := ClsIndex(clsList, ClassOf(c));
     if ExStyleOf(c) = '0' then exs := '0' else exs := '512';
-    L(s, '    h' + c.Name + ' = CreateWindowExW(' + exs + '_c_int, c_loc(cls_' + IntToStr(ci) + '), c_loc(cap_' +
-      c.Name + '), &');
-    L(s, '      ' + F90Int(NumStyleM(M, i)) + ', ' + IntToStr(c.Left) + '_c_int, ' + IntToStr(c.Top) +
-      '_c_int, ' + IntToStr(c.Width) + '_c_int, ' + IntToStr(CtlHeight(c)) + '_c_int, &');
-    L(s, '      hParent, transfer(int(ID_' + c.Name + ', c_intptr_t), c_null_ptr), hi, c_null_ptr)');
-    L(s, '    r = SendMessageW(h' + c.Name + ', WM_SETFONT, transfer(fnt, 0_c_intptr_t), 1_c_intptr_t)');
-    im := InitMsgs(c);
-    for k := 0 to High(im) do
-      L(s, '    r = SendMessageW(h' + c.Name + ', ' + IntToStr(im[k].Msg) + '_c_int, ' + IntToStr(im[k].W) +
-        '_c_intptr_t, ' + IntToStr(im[k].L) + '_c_intptr_t)');
+    if c.Kind = ckNumeric then
+    begin
+      mx := ClampMax(c, MaxInt);
+      ei := ClsIndex(clsList, 'EDIT');
+      if GroupFlag(M, i) then sty := F90Int($50032080) else sty := F90Int($50012080);
+      { 버디 Edit: WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL|ES_NUMBER (+WS_GROUP) }
+      L(s, '    h' + c.Name + ' = CreateWindowExW(512_c_int, c_loc(cls_' + IntToStr(ei) + '), c_loc(cap_' +
+        c.Name + '), &');
+      L(s, '      ' + sty + ', ' + IntToStr(c.Left) + '_c_int, ' + IntToStr(c.Top) +
+        '_c_int, ' + IntToStr(c.Width) + '_c_int, ' + IntToStr(CtlHeight(c)) + '_c_int, &');
+      L(s, '      hParent, c_null_ptr, hi, c_null_ptr)');
+      L(s, '    r = SendMessageW(h' + c.Name + ', WM_SETFONT, transfer(fnt, 0_c_intptr_t), 1_c_intptr_t)');
+      L(s, '    h' + c.Name + 'UpDown = CreateWindowExW(0_c_int, c_loc(cls_' + IntToStr(ci) + '), c_loc(cap_' +
+        c.Name + '), &');
+      L(s, '      ' + F90Int(NumStyleM(M, i)) + ', ' + IntToStr(c.Left + c.Width - 16) + '_c_int, ' + IntToStr(c.Top) +
+        '_c_int, 16_c_int, ' + IntToStr(CtlHeight(c)) + '_c_int, &');
+      L(s, '      hParent, transfer(int(ID_' + c.Name + ', c_intptr_t), c_null_ptr), hi, c_null_ptr)');
+      L(s, '    r = SendMessageW(h' + c.Name + 'UpDown, WM_SETFONT, transfer(fnt, 0_c_intptr_t), 1_c_intptr_t)');
+      L(s, '    r = SendMessageW(h' + c.Name + 'UpDown, 1135_c_int, 0_c_intptr_t, ' + IntToStr(mx) + '_c_intptr_t)');   { UDM_SETRANGE32 }
+      L(s, '    r = SendMessageW(h' + c.Name + 'UpDown, 1137_c_int, 0_c_intptr_t, ' +
+        IntToStr(ClampVal(c, mx)) + '_c_intptr_t)');   { UDM_SETPOS32 }
+    end
+    else
+    begin
+      L(s, '    h' + c.Name + ' = CreateWindowExW(' + exs + '_c_int, c_loc(cls_' + IntToStr(ci) + '), c_loc(cap_' +
+        c.Name + '), &');
+      L(s, '      ' + F90Int(NumStyleM(M, i)) + ', ' + IntToStr(c.Left) + '_c_int, ' + IntToStr(c.Top) +
+        '_c_int, ' + IntToStr(c.Width) + '_c_int, ' + IntToStr(CtlHeight(c)) + '_c_int, &');
+      L(s, '      hParent, transfer(int(ID_' + c.Name + ', c_intptr_t), c_null_ptr), hi, c_null_ptr)');
+      L(s, '    r = SendMessageW(h' + c.Name + ', WM_SETFONT, transfer(fnt, 0_c_intptr_t), 1_c_intptr_t)');
+      im := InitMsgs(c);
+      for k := 0 to High(im) do
+        L(s, '    r = SendMessageW(h' + c.Name + ', ' + IntToStr(im[k].Msg) + '_c_int, ' + IntToStr(im[k].W) +
+          '_c_intptr_t, ' + IntToStr(im[k].L) + '_c_intptr_t)');
+      if c.Kind in [ckListView, ckTabControl] then
+      begin
+        cols := SplitCommas(c.Caption);
+        for j := 0 to High(cols) do
+          if c.Kind = ckListView then
+            L(s, '    call MIDE_AddLvColumn(h' + c.Name + ', ' + IntToStr(j) + '_c_int, c_loc(col_' +
+              c.Name + '_' + IntToStr(j + 1) + '))')
+          else
+            L(s, '    call MIDE_AddTab(h' + c.Name + ', ' + IntToStr(j) + '_c_int, c_loc(tab_' +
+              c.Name + '_' + IntToStr(j + 1) + '))');
+      end;
+    end;
   end;
   L(s, '  end subroutine CreateControls');
   L(s);
@@ -1833,6 +2267,8 @@ begin
           L(s, '    JTextPane ' + c.Name + ';');
           L(s, '    JScrollPane ' + c.Name + '_sp;');
         end;
+      ckDataGridView, ckPictureBox, ckMaskedTextBox, ckCheckedListBox, ckLinkLabel, ckMonthCalendar:
+        L(s, '    JPanel ' + c.Name + ';');   { .NET 전용: KindSupported 에서 차단됨 }
       ckCustom:
         if c.WinClass <> '' then L(s, '    ' + c.WinClass + ' ' + c.Name + ';')
         else L(s, '    JPanel ' + c.Name + ';');
@@ -2032,6 +2468,13 @@ begin
             IntToStr(c.Width) + ', ' + IntToStr(c.Height) + ');');
           PushAdd(n);
         end;
+      ckDataGridView, ckPictureBox, ckMaskedTextBox, ckCheckedListBox, ckLinkLabel, ckMonthCalendar:
+        begin
+          L(s, '        ' + n + ' = new JPanel(null);');   { .NET 전용: KindSupported 에서 차단됨 }
+          L(s, '        ' + n + '.setBounds(' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' +
+            IntToStr(c.Width) + ', ' + IntToStr(c.Height) + ');');
+          PushAdd(n);
+        end;
       ckGroupBox, ckPanel:
         begin
           L(s, '        ' + n + ' = new JPanel(null);');
@@ -2114,6 +2557,12 @@ begin
     ckDateTime: Result := 'DateTimePicker';
     ckNumeric: Result := 'NumericUpDown';
     ckRichText: Result := 'RichTextBox';
+    ckDataGridView: Result := 'DataGridView';
+    ckPictureBox: Result := 'PictureBox';
+    ckMaskedTextBox: Result := 'MaskedTextBox';
+    ckCheckedListBox: Result := 'CheckedListBox';
+    ckLinkLabel: Result := 'LinkLabel';
+    ckMonthCalendar: Result := 'MonthCalendar';
     ckCustom:
       if C.WinClass <> '' then Result := C.WinClass else Result := 'Panel';
   else
@@ -2128,6 +2577,12 @@ begin
     ckListBox, ckComboBox, ckListView, ckTabControl: Result := 'SelectedIndexChanged';
     ckTrackBar, ckNumeric: Result := 'ValueChanged';
     ckTreeView: Result := 'AfterSelect';
+    ckDataGridView: Result := 'SelectionChanged';
+    ckMaskedTextBox: Result := 'TextChanged';
+    ckCheckedListBox: Result := 'ItemCheck';
+    ckLinkLabel: Result := 'LinkClicked';
+    ckMonthCalendar: Result := 'DateChanged';
+    ckPictureBox: Result := 'Click';
   else
     Result := 'Click';
   end;
@@ -2325,10 +2780,10 @@ begin
     St(n + '.SetBounds(' + IntToStr(c.Left - ox) + ', ' + IntToStr(c.Top - oy) + ', ' + IntToStr(c.Width) + ', ' +
       IntToStr(c.Height) + ')');
     St(n + '.TabIndex = ' + IntToStr(i));
-    if KindHasCaption(c.Kind) and not (c.Kind in [ckListView, ckTabControl]) then
+    if KindHasCaption(c.Kind) and not (c.Kind in [ckListView, ckTabControl, ckDataGridView, ckMaskedTextBox]) then
       St(n + '.Text = ' + NetStr(c.Caption, VB));
     case c.Kind of
-      ckLabel: St(n + '.AutoSize = ' + BoolS(False));
+      ckLabel, ckLinkLabel: St(n + '.AutoSize = ' + BoolS(False));
       ckMemo:
         begin
           St(n + '.Multiline = ' + BoolS(True));
@@ -2371,6 +2826,23 @@ begin
             St(n + '.TabPages.Add(' + n + '_tab' + IntToStr(j + 1) + ')');
           end;
         end;
+      ckDataGridView:
+        begin
+          cols := SplitCommas(c.Caption);
+          for j := 0 to High(cols) do
+            St(n + '.Columns.Add(' + NetStr('Column' + IntToStr(j + 1), VB) + ', ' + NetStr(cols[j], VB) + ')');
+          for j := 0 to High(cols) do
+            if VB then St(n + '.Columns(' + IntToStr(j) + ').Width = 100')
+            else St(n + '.Columns[' + IntToStr(j) + '].Width = 100');
+        end;
+      ckPictureBox:
+        St(n + '.BorderStyle = BorderStyle.FixedSingle');
+      ckMaskedTextBox:
+        St(n + '.Mask = ' + NetStr(c.Caption, VB));
+      ckCheckedListBox:
+        St(n + '.CheckOnClick = ' + BoolS(True));
+      ckMonthCalendar:
+        St(n + '.MaxSelectionCount = 1');
     end;
     if (c.Handler <> '') and KindHasEvent(c.Kind) then
     begin

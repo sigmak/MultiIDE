@@ -1,7 +1,7 @@
 # MultiIDE
 
-> **상태: 개발 중단(보류) — 5단계 스냅샷, 버전 0.5.0**
-> 완성된 제품이 아니라, 중단 시점의 소스를 공개·보관하기 위해 정리한 저장소입니다.
+> **상태: 개발 재개 — 6단계, 버전 0.6.0**
+> 5단계까지 중단됐던 프로젝트를 다시 이어서 개발 중입니다. 완성된 제품은 아닙니다.
 > 알려진 한계는 [8. 현재 한계](#8-현재-한계-다음-단계)를 먼저 확인하세요.
 
 Delphi 스타일의 **Windows 전용** 경량 IDE입니다. 하나의 에디터와 폼 디자이너로
@@ -109,7 +109,7 @@ build.bat debug    (디버그)
 | **이벤트 핸들러 만들기** | 컴포넌트를 **더블클릭** → 핸들러 골격을 소스에 추가하고 그 위치로 이동 |
 | 폼 ↔ 소스 전환 | **F12** |
 
-각 컴포넌트의 이벤트는 하나입니다(Button/CheckBox/Radio/Label/ListBox = `OnClick`, Edit/Memo/ComboBox/TrackBar/TreeView/ListView/TabControl/NumericUpDown/RichText = `OnChange`). GroupBox, Panel, ProgressBar, DateTimePicker, Custom은 이벤트가 없습니다.
+각 컴포넌트의 이벤트는 하나입니다(Button/CheckBox/Radio/Label/ListBox/PictureBox/LinkLabel = `OnClick`, Edit/Memo/ComboBox/TrackBar/TreeView/ListView/TabControl/NumericUpDown/RichText/DataGridView/MaskedTextBox/CheckedListBox/MonthCalendar = `OnChange`). GroupBox, Panel, ProgressBar, DateTimePicker, Custom은 이벤트가 없습니다.
 
 **GroupBox / Panel은 "틀"입니다.** 다른 컴포넌트를 담는 부모가 아니라 뒤쪽에 깔리는 그림 요소라서(항상 맨 뒤에 추가됩니다), 틀을 옮길 때 안쪽 컴포넌트는 따라 움직이지 않습니다(.NET 백엔드는 예외: 틀 안의 컨트롤이 실제 자식이 되어 실행 시에는 함께 움직입니다). 틀과 안쪽 컴포넌트를 함께 옮기려면 **영역 선택**으로 한꺼번에 선택하세요. (영역 선택은 틀이 영역 안에 완전히 들어올 때만 틀을 선택합니다.)
 
@@ -132,21 +132,30 @@ build.bat debug    (디버그)
 | TrackBar | Change | ● | ● | ● | ● |
 | TreeView | Change | ● | ● | ● | ● |
 | DateTimePicker | 없음 | ● | – | ● | ● |
-| ListView (열 이름은 쉼표로 구분) | Change | – | ● | ● (JTable) | ● |
-| TabControl (탭 이름은 쉼표로 구분) | Change | – | ● | ● | ● |
-| NumericUpDown | Change | – | ● | ● | ● |
-| RichText | Change | – | ● | ● | ● |
+| ListView (열 이름은 쉼표로 구분) | Change | ● | ● | ● (JTable) | ● |
+| TabControl (탭 이름은 쉼표로 구분) | Change | ● | ● | ● | ● |
+| NumericUpDown | Change | ● | ● | ● | ● |
+| RichText | Change | ● | ● | ● | ● |
+| DataGridView (열 이름은 쉼표로 구분, .NET 전용) | Change | – | – | – | ● |
+| PictureBox (.NET 전용) | Click | – | – | – | ● |
+| MaskedTextBox (`Mask` 속성, .NET 전용) | Change | – | – | – | ● |
+| CheckedListBox (.NET 전용) | Change | – | – | – | ● |
+| LinkLabel (.NET 전용) | Click | – | – | – | ● |
+| MonthCalendar (.NET 전용) | Change | – | – | – | ● |
 | **Custom** (DLL/OCX/외부 컨트롤) | 없음 | ● | ● | ● | ● |
 
 - ProgressBar/TrackBar/NumericUpDown은 속성 검사기에서 `Value`와 `Max`를 정합니다.
 - 연속으로 놓은 RadioButton은 한 그룹입니다(순서 = PageUp/PageDown 순서). .NET에서는 같은 컨테이너(폼 또는 틀) 안의 라디오가 한 그룹입니다.
-- Win32 계열(FPC/FreeBASIC/C/gfortran)은 ProgressBar, TrackBar, TreeView, DateTimePicker가 쓰는 공용 컨트롤을 위해 `InitCommonControls`를 자동으로 호출합니다. gfortran은 `-lcomctl32`가 필요하며 `MIDE:AUTOFLAGS` 지시문으로 자동 추가됩니다.
+- Win32 계열(FPC/FreeBASIC/C/gfortran)은 ProgressBar, TrackBar, TreeView, ListView, TabControl, DateTimePicker, NumericUpDown이 쓰는 공용 컨트롤을 위해 `InitCommonControls`를 자동으로 호출합니다. gfortran은 `-lcomctl32`가 필요하며 `MIDE:AUTOFLAGS` 지시문으로 자동 추가됩니다.
+- Win32 계열의 ListView 열과 TabControl 탭은 `Caption`의 쉼표 목록으로 실행 시 생성됩니다. NumericUpDown은 버디 Edit 방식이라 `h<이름>`이 Edit 핸들(`GetCtlText`/`SetCtlText` 사용 가능), `h<이름>UpDown`이 업다운 핸들이며, 이벤트는 업다운의 `UDN_DELTAPOS`로 옵니다. RichText(`RichEdit20W`)가 있으면 생성 코드가 `riched20.dll`을 자동으로 로드합니다.
+- .NET 전용 컨트롤 6종(DataGridView, PictureBox, MaskedTextBox, CheckedListBox, LinkLabel, MonthCalendar)은 C#/VB.NET 폼의 툴박스에만 표시됩니다. DataGridView의 `Caption`은 열 이름(쉼표 구분), MaskedTextBox의 `Caption`은 `Mask` 문자열(예: `0000-00-00`)입니다. 샘플은 `samples/NetControls_cs.mfm`, Win32 4종 샘플은 `samples/Win32Controls_fpc.mfm`을 참고하세요.
 
 ### .NET (C# / VB.NET) 백엔드
 
 - **Windows에 기본 포함된 `csc.exe` / `vbc.exe`(.NET Framework 4)를 그대로 씁니다.** 별도 설치가 필요 없습니다(`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\`).
 - WinForms 코드를 생성합니다. **GroupBox/Panel 안에 완전히 들어오는 컨트롤은 실제 자식 컨트롤**이 되어(위치는 자동으로 상대 좌표로 변환) 틀을 옮기면 같이 움직입니다.
 - 이벤트 핸들러는 `void Button1Click()` (C#) / `Sub Button1Click()` (VB) 형식입니다.
+- .NET 전용 컨트롤의 이벤트는 DataGridView=`SelectionChanged`, MaskedTextBox=`TextChanged`, CheckedListBox=`ItemCheck`, LinkLabel=`LinkClicked`, MonthCalendar=`DateChanged`, PictureBox=`Click`에 연결됩니다.
 - 소스 맨 위 `MIDE:FLAGS=/target:winexe ...`가 GUI 프로그램 옵션입니다. 콘솔 프로그램으로 바꾸려면 `/target:exe`로 고치세요.
 
 ### Custom 컴포넌트: DLL / OCX / 외부 컨트롤 추가
@@ -221,6 +230,7 @@ FPC, FreeBASIC, C, gfortran은 빌드(F7) 결과가 이미 exe입니다. Python�
 - BCC 5.5는 mingw gcc(C89)로 검증했고, 공용 컨트롤(`commctrl.h`)을 쓰는 코드는 BCC 5.5의 `import32.lib`에 `comctl32`가 포함된 환경을 가정합니다.
 - 이번 단계의 PowerShell 도구(OCX 정보 조회, .NET 컨트롤 찾기)와 시작 화면/정보 창은 이 환경에서 실행해 보지 못했습니다.
 - 디버거, 자동완성은 없습니다.
+- 6단계에서 추가한 Win32 ListView/TabControl/NumericUpDown/RichText 생성 코드와 .NET 전용 컨트롤 6종은 아직 실제 Windows 환경에서 충분히 검증되지 않았습니다.
 
 ## 9. 저장소 구조
 

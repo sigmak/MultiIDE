@@ -225,8 +225,9 @@ begin
       if KindHasCaption(c.Kind) then
       begin
         case c.Kind of
-          ckEdit, ckMemo, ckComboBox, ckRichText: AddRow('Caption', 'Text', c.Caption);
-          ckListView: AddRow('Caption', 'Columns (a,b,c)', c.Caption);
+          ckEdit, ckMemo, ckComboBox, ckRichText, ckLinkLabel: AddRow('Caption', 'Text', c.Caption);
+          ckListView, ckDataGridView: AddRow('Caption', 'Columns (a,b,c)', c.Caption);
+          ckMaskedTextBox: AddRow('Caption', 'Mask', c.Caption);
           ckTabControl: AddRow('Caption', 'Tabs (a,b,c)', c.Caption);
           ckCustom: AddRow('Caption', 'Text / ProgID', c.Caption);
         else
@@ -658,6 +659,132 @@ begin
         rc2.Top := (rt.Top + rt.Bottom) div 2;
         DrawFrameControl(dc, rc2, DFC_SCROLL, DFCS_SCROLLDOWN);
       end;
+    ckDataGridView:
+      begin
+        br := CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(dc, rr, br);
+        DeleteObject(br);
+        DrawEdge(dc, rr, EDGE_SUNKEN, BF_RECT);
+        rt := rr;
+        InflateRect(rt, -S(2), -S(2));
+        for k2 := 0 to PartCount(C.Caption) - 1 do
+        begin
+          rc2 := rt;
+          rc2.Left := rt.Left + k2 * S(100);
+          rc2.Right := rc2.Left + S(100);
+          rc2.Bottom := rt.Top + S(20);
+          if rc2.Left >= rt.Right then Break;
+          if rc2.Right > rt.Right then rc2.Right := rt.Right;
+          DrawEdge(dc, rc2, EDGE_RAISED, BF_RECT);
+          t := NthPart(C.Caption, k2);
+          InflateRect(rc2, -S(4), 0);
+          DrawTextW(dc, PWideChar(t), Length(t), rc2, DT_SINGLELINE or DT_LEFT or DT_VCENTER or DT_NOPREFIX or DT_END_ELLIPSIS);
+        end;
+        pen := CreatePen(PS_SOLID, 1, RGB(210, 210, 210));
+        oldPen := SelectObject(dc, pen);
+        for k2 := 1 to 6 do
+        begin
+          bs := rt.Top + S(20) + k2 * S(18);
+          if bs >= rt.Bottom then Break;
+          MoveToEx(dc, rt.Left, bs, nil);
+          LineTo(dc, rt.Right, bs);
+        end;
+        for k2 := 1 to PartCount(C.Caption) - 1 do
+        begin
+          bs := rt.Left + k2 * S(100);
+          if bs >= rt.Right then Break;
+          MoveToEx(dc, bs, rt.Top + S(20), nil);
+          LineTo(dc, bs, rt.Bottom);
+        end;
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+      end;
+    ckPictureBox:
+      begin
+        br := CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(dc, rr, br);
+        DeleteObject(br);
+        DrawEdge(dc, rr, EDGE_SUNKEN, BF_RECT);
+        pen := CreatePen(PS_SOLID, 1, RGB(160, 160, 160));
+        oldPen := SelectObject(dc, pen);
+        SelectObject(dc, GetStockObject(NULL_BRUSH));
+        MoveToEx(dc, rr.Left + S(4), rr.Bottom - S(4), nil);
+        LineTo(dc, rr.Left + (rr.Right - rr.Left) div 3, rr.Top + (rr.Bottom - rr.Top) div 2);
+        LineTo(dc, rr.Left + (rr.Right - rr.Left) div 2, rr.Bottom - S(4));
+        LineTo(dc, rr.Left + (rr.Right - rr.Left) * 2 div 3, rr.Top + (rr.Bottom - rr.Top) * 2 div 5);
+        LineTo(dc, rr.Right - S(4), rr.Bottom - S(4));
+        Ellipse(dc, rr.Left + S(10), rr.Top + S(8), rr.Left + S(28), rr.Top + S(26));
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+      end;
+    ckCheckedListBox:
+      begin
+        br := CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(dc, rr, br);
+        DeleteObject(br);
+        DrawEdge(dc, rr, EDGE_SUNKEN, BF_RECT);
+        rt := rr;
+        InflateRect(rt, -S(4), -S(3));
+        for k2 := 0 to 4 do
+        begin
+          rc2 := rt;
+          rc2.Top := rt.Top + k2 * S(18);
+          rc2.Bottom := rc2.Top + S(18);
+          if rc2.Bottom > rt.Bottom then Break;
+          bs := S(13);
+          rc2.Right := rc2.Left + bs;
+          rc2.Top := rc2.Top + (S(18) - bs) div 2;
+          rc2.Bottom := rc2.Top + bs;
+          st := DFCS_BUTTONCHECK;
+          if k2 = 0 then st := st or DFCS_CHECKED;
+          DrawFrameControl(dc, rc2, DFC_BUTTON, st);
+          rc2 := rt;
+          rc2.Top := rt.Top + k2 * S(18);
+          rc2.Bottom := rc2.Top + S(18);
+          rc2.Left := rc2.Left + bs + S(5);
+          t := 'Item' + IntToStr(k2 + 1);
+          DrawTextW(dc, PWideChar(t), Length(t), rc2, DT_SINGLELINE or DT_LEFT or DT_VCENTER or DT_NOPREFIX);
+        end;
+      end;
+    ckLinkLabel:
+      begin
+        SetTextColor(dc, RGB(0, 0, 200));
+        DrawTextW(dc, PWideChar(t), Length(t), rr, DT_SINGLELINE or DT_LEFT or DT_TOP or DT_NOPREFIX);
+        SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
+      end;
+    ckMonthCalendar:
+      begin
+        br := CreateSolidBrush(RGB(255, 255, 255));
+        FillRect(dc, rr, br);
+        DeleteObject(br);
+        DrawEdge(dc, rr, EDGE_SUNKEN, BF_RECT);
+        rt := rr;
+        InflateRect(rt, -S(2), -S(2));
+        rc2 := rt;
+        rc2.Bottom := rt.Top + S(20);
+        br := CreateSolidBrush(RGB(220, 232, 250));
+        FillRect(dc, rc2, br);
+        DeleteObject(br);
+        t := '2026-01';
+        DrawTextW(dc, PWideChar(t), Length(t), rc2, DT_SINGLELINE or DT_CENTER or DT_VCENTER or DT_NOPREFIX);
+        pen := CreatePen(PS_SOLID, 1, RGB(220, 220, 220));
+        oldPen := SelectObject(dc, pen);
+        for k2 := 1 to 6 do
+        begin
+          bs := rt.Left + MulDiv(rt.Right - rt.Left, k2, 7);
+          MoveToEx(dc, bs, rt.Top + S(20), nil);
+          LineTo(dc, bs, rt.Bottom);
+        end;
+        for k2 := 1 to 5 do
+        begin
+          bs := rt.Top + S(20) + MulDiv(rt.Bottom - rt.Top - S(20), k2, 6);
+          if bs >= rt.Bottom then Break;
+          MoveToEx(dc, rt.Left, bs, nil);
+          LineTo(dc, rt.Right, bs);
+        end;
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+      end;
     ckCustom:
       begin
         pen := CreatePen(PS_DASH, 1, RGB(90, 90, 90));
@@ -671,7 +798,7 @@ begin
         t := 'Custom: ' + t;
         DrawTextW(dc, PWideChar(t), Length(t), rr, DT_SINGLELINE or DT_CENTER or DT_VCENTER or DT_NOPREFIX or DT_END_ELLIPSIS);
       end;
-    ckEdit, ckMemo, ckListBox, ckComboBox, ckRichText:
+    ckEdit, ckMemo, ckListBox, ckComboBox, ckRichText, ckMaskedTextBox:
       begin
         br := CreateSolidBrush(RGB(255, 255, 255));
         FillRect(dc, rr, br);
@@ -688,7 +815,7 @@ begin
           rt.Left := rt.Right - S(16);
           DrawFrameControl(dc, rt, DFC_SCROLL, DFCS_SCROLLDOWN);
         end
-        else if C.Kind = ckEdit then
+        else if (C.Kind = ckEdit) or (C.Kind = ckMaskedTextBox) then
           DrawTextW(dc, PWideChar(t), Length(t), rt, DT_SINGLELINE or DT_LEFT or DT_VCENTER or DT_NOPREFIX)
         else if (C.Kind = ckMemo) or (C.Kind = ckRichText) then
           DrawTextW(dc, PWideChar(t), Length(t), rt, DT_LEFT or DT_TOP or DT_WORDBREAK or DT_NOPREFIX);
