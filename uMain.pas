@@ -31,6 +31,7 @@ const
   IDM_NEWFORM = 107;  IDM_TOGGLE = 163;  IDM_PACK = 146;
   IDM_REGSVR = 164;  IDM_OCXINFO = 165;  IDM_NETTYPES = 166;
   IDM_AUTOC_TOGGLE = 167;
+  IDM_CALLTIP_TOGGLE = 168;
   IDM_DBG_START = 151;  IDM_DBG_CONT = 152;  IDM_DBG_OVER = 153;
   IDM_DBG_IN = 154;  IDM_DBG_OUT = 155;  IDM_DBG_STOP = 156;
   IDM_DBG_BP = 157;  IDM_DBG_CLEARBP = 158;
@@ -148,6 +149,20 @@ var
   CompCacheTick: QWord = 0;
   CompCacheDocLen: Integer = -1;
   CompCacheFormSig: UnicodeString;
+  ParamHintEnabled: Boolean = True;     { 함수 파라미터 힌트(콜팁) 표시 }
+  CallTipActive: Boolean = False;
+  CallTipOpenPos: LRESULT = -1;         { 콜팁을 띄운 여는 괄호 위치 }
+  CallTipText: UnicodeString;
+  CallTipParam: Integer = -1;
+  SigCache: TCompSignatures;            { 현재 문서 정의 시그니처 캐시 }
+  SigCacheDoc: Pointer = nil;
+  SigCachePath: UnicodeString;
+  SigCacheProf: Integer = -1;
+  SigCacheTick: QWord = 0;
+  SigCacheDocLen: Integer = -1;
+  SigForceTick: QWord = 0;              { 정의 강제 재파싱을 한 마지막 시각 }
+  BuiltinSigCache: TCompSignatures;     { 내장 시그니처 표 캐시 }
+  BuiltinSigLang: Integer = -1;
 
 function S(X: Integer): Integer;
 begin
@@ -182,6 +197,7 @@ procedure RefreshDebugMarkers; forward;
 procedure LaunchDebugger(const Path: UnicodeString; ProfIdx: Integer); forward;
 procedure DebugStop; forward;
 procedure InvalidateCompCache; forward;
+procedure HideCallTip; forward;
 
 procedure LoadSettings;
 var
@@ -395,6 +411,7 @@ procedure ActivateDoc(Idx: Integer);
 begin
   if (Idx < 0) or (Idx > High(Docs)) then Exit;
   if hSci <> 0 then Sci(hSci, SCI_AUTOCCANCEL);
+  HideCallTip;
   Switching := True;
   try
     SaveViewState;
@@ -2934,6 +2951,13 @@ begin
   CompCacheDocLen := -1;
   CompCacheFormSig := '';
   SetLength(CompCacheWords, 0);
+  SigCacheDoc := nil;
+  SigCachePath := '';
+  SigCacheProf := -1;
+  SigCacheTick := 0;
+  SigCacheDocLen := -1;
+  SetLength(SigCache, 0);
+  HideCallTip;
 end;
 
 function CompAllowHyphen(ProfIdx: Integer): Boolean;
@@ -3089,6 +3113,199 @@ begin
   CompCacheFormSig := FormSig;
 end;
 
+{ ---------------------------------------------------------------- 파라미터 힌트 }
+
+{ 프로필 렉서/코드 생성기에서 시그니처 파싱용 언어를 유도한다 }
+function CompLanguage(ProfIdx: Integer): Integer;
+var
+  lex, gen: UnicodeString;
+begin
+  Result := COMP_LANG_GENERIC;
+  if (ProfIdx < 0) or (ProfIdx > High(Profiles)) then Exit;
+  lex := UnicodeString(Profiles[ProfIdx].Lexer);
+  gen := Profiles[ProfIdx].CodeGen;
+  if UnicodeCompareText(lex, 'pascal') = 0 then
+    Result := COMP_LANG_PASCAL
+  else if UnicodeCompareText(lex, 'python') = 0 then
+    Result := COMP_LANG_PYTHON
+  else if UnicodeCompareText(lex, 'vb') = 0 then
+    Result := COMP_LANG_VB
+  else if UnicodeCompareText(lex, 'freebasic') = 0 then
+    Result := COMP_LANG_BASIC
+  else if UnicodeCompareText(lex, 'fortran') = 0 then
+    Result := COMP_LANG_FORTRAN
+  else if UnicodeCompareText(lex, 'COBOL') = 0 then
+    Result := COMP_LANG_COBOL
+  else if UnicodeCompareText(lex, 'cpp') = 0 then
+  begin
+    if UnicodeCompareText(gen, 'java-swing') = 0 then
+      Result := COMP_LANG_JAVA
+    else if UnicodeCompareText(gen, 'cs-winforms') = 0 then
+      Result := COMP_LANG_CSHARP
+    else
+      Result := COMP_LANG_C;
+  end;
+end;
+
+procedure HideCallTip;
+begin
+  if (hSci <> 0) and (Sci(hSci, SCI_CALLTIPACTIVE) <> 0) then
+    Sci(hSci, SCI_CALLTIPCANCEL);
+  CallTipActive := False;
+  CallTipOpenPos := -1;
+  CallTipText := '';
+  CallTipParam := -1;
+end;
+
+{ 현재 문서 정의 시그니처 캐시 갱신 (자동완성 후보 캐시와 같은 기준) }
+procedure EnsureSigCache(Force: Boolean);
+var
+  prof: Integer;
+  docLen, got: LRESULT;
+  buf: RawByteString;
+begin
+  prof := Docs[Cur].Prof;
+  docLen := Sci(hSci, SCI_GETLENGTH);
+  if (not Force) and (SigCacheDoc = Docs[Cur].SciDoc) and
+    (SigCacheProf = prof) and
+    (UnicodeCompareText(SigCachePath, Docs[Cur].Path) = 0) and
+    (Abs(docLen - SigCacheDocLen) <= 128) and
+    (GetTickCount64 - SigCacheTick < COMP_CACHE_MS) then
+    Exit;
+  SetLength(SigCache, 0);
+  if docLen <= COMP_MAX_SCAN_BYTES then
+  begin
+    SetLength(buf, docLen + 1);
+    got := Sci(hSci, SCI_GETTEXT, docLen + 1, LPARAM(PAnsiChar(buf)));
+    SetLength(buf, got);
+    SigCache := CompParseSignatures(buf, CompLanguage(prof));
+  end;
+  SigCacheDoc := Docs[Cur].SciDoc;
+  SigCachePath := Docs[Cur].Path;
+  SigCacheProf := prof;
+  SigCacheTick := GetTickCount64;
+  SigCacheDocLen := Integer(docLen);
+end;
+
+{ 에디터 텍스트 구간을 바이트 문자열로 읽는다 }
+function EditorTextRange(StartPos, EndPos: LRESULT): RawByteString;
+type
+  TTextRangeFull = record
+    CpMin, CpMax: PtrInt;
+    Text: PAnsiChar;
+  end;
+var
+  tr: TTextRangeFull;
+  got: LRESULT;
+begin
+  Result := '';
+  if EndPos <= StartPos then Exit;
+  SetLength(Result, EndPos - StartPos + 1);
+  tr.CpMin := StartPos;
+  tr.CpMax := EndPos;
+  tr.Text := PAnsiChar(Result);
+  got := Sci(hSci, SCI_GETTEXTRANGEFULL, 0, LPARAM(@tr));
+  if (got >= 0) and (got < EndPos - StartPos) then
+    SetLength(Result, got)
+  else
+    SetLength(Result, EndPos - StartPos);
+end;
+
+{ 캐럿 위치의 함수 호출에 맞춰 콜팁을 띄우거나 현재 파라미터 강조를 옮긴다.
+  문서 정의가 내장 표보다 우선한다 }
+procedure UpdateCallTip;
+const
+  CALLTIP_SCAN_BYTES = 20000;   { 캐럿 앞에서 거슬러 볼 최대 바이트 }
+var
+  prof, lang, paramIndex, openOffset, hlStart, hlEnd: Integer;
+  caretPos, startPos, openPos: LRESULT;
+  snippet: RawByteString;
+  funcName: UnicodeString;
+  sig: TCompSignature;
+  found: Boolean;
+begin
+  if Switching or (Cur < 0) or (Cur > High(Docs)) or (Docs[Cur].Kind <> 0) or
+    not ParamHintEnabled or (GetFocus <> hSci) then
+  begin
+    HideCallTip;
+    Exit;
+  end;
+  if Sci(hSci, SCI_GETSELECTIONSTART) <> Sci(hSci, SCI_GETSELECTIONEND) then
+  begin
+    HideCallTip;
+    Exit;
+  end;
+  prof := Docs[Cur].Prof;
+  lang := CompLanguage(prof);
+  caretPos := Sci(hSci, SCI_GETCURRENTPOS);
+  startPos := caretPos - CALLTIP_SCAN_BYTES;
+  if startPos < 0 then startPos := 0;
+  snippet := EditorTextRange(startPos, caretPos);
+  if not CompCallContext(snippet, lang, funcName, paramIndex, openOffset) then
+  begin
+    HideCallTip;
+    Exit;
+  end;
+  EnsureSigCache(False);
+  found := CompFindSignature(SigCache, funcName, paramIndex, sig);
+  if (not found) and (GetTickCount64 - SigForceTick >= COMP_CACHE_MS) then
+  begin
+    { 방금 정의를 입력했을 수 있으니 강제 갱신해 다시 찾는다 (1초에 한 번까지) }
+    SigForceTick := GetTickCount64;
+    EnsureSigCache(True);
+    found := CompFindSignature(SigCache, funcName, paramIndex, sig);
+  end;
+  if not found then
+  begin
+    if BuiltinSigLang <> lang then
+    begin
+      BuiltinSigCache := CompBuiltinSignatures(lang);
+      BuiltinSigLang := lang;
+    end;
+    found := CompFindSignature(BuiltinSigCache, funcName, paramIndex, sig);
+  end;
+  if not found then
+  begin
+    HideCallTip;
+    Exit;
+  end;
+  openPos := startPos + openOffset;
+  if not CompSignatureParamRange(sig, paramIndex, hlStart, hlEnd) then
+  begin
+    hlStart := 0;
+    hlEnd := 0;
+  end;
+  if CallTipActive and (Sci(hSci, SCI_CALLTIPACTIVE) <> 0) and
+    (CallTipOpenPos = openPos) and (CallTipText = sig.Text) then
+  begin
+    { 같은 호출이면 강조만 옮긴다 }
+    if CallTipParam <> paramIndex then
+      Sci(hSci, SCI_CALLTIPSETHLT, hlStart, hlEnd);
+    CallTipParam := paramIndex;
+    Exit;
+  end;
+  { 자동완성 팝업과 겹치지 않게 먼저 닫는다 }
+  Sci(hSci, SCI_AUTOCCANCEL);
+  Sci(hSci, SCI_CALLTIPSETBACK, RGBc(255, 255, 225));
+  Sci(hSci, SCI_CALLTIPSETFORE, RGBc(0, 0, 0));
+  Sci(hSci, SCI_CALLTIPSETFOREHLT, RGBc(0, 0, 200));
+  SendStr(hSci, SCI_CALLTIPSHOW, openPos, UTF8Encode(sig.Text));
+  Sci(hSci, SCI_CALLTIPSETHLT, hlStart, hlEnd);
+  CallTipActive := True;
+  CallTipOpenPos := openPos;
+  CallTipText := sig.Text;
+  CallTipParam := paramIndex;
+end;
+
+procedure ToggleParamHint;
+begin
+  ParamHintEnabled := not ParamHintEnabled;
+  Settings.SetInt('Editor', 'ParamHint', Ord(ParamHintEnabled));
+  SaveSettings;
+  if not ParamHintEnabled then
+    HideCallTip;
+end;
+
 procedure ShowAutoComplete(Manual: Boolean);
 var
   prof: Integer;
@@ -3134,6 +3351,7 @@ begin
   stops := ' .,;:()[]{}<>+*/%=!&|^~?@#$"''`\';
   if not allowHyphen then stops := stops + '-';
   SendStr(hSci, SCI_AUTOCSTOPS, 0, stops);
+  HideCallTip;   { 자동완성 팝업과 콜팁이 겹치지 않게 }
   SendStr(hSci, SCI_AUTOCSHOW, Length(prefix), CompJoin(cand));
 end;
 
@@ -3149,6 +3367,19 @@ end;
 procedure EditorCharAdded(Ch: Integer);
 begin
   AutoIndent(Ch);
+  if Ch = Ord('(') then
+  begin
+    { 자동완성 확정 뒤 '('를 입력하면 파라미터 힌트가 이어서 뜬다 }
+    Sci(hSci, SCI_AUTOCCANCEL);
+    UpdateCallTip;
+    Exit;
+  end;
+  if (Ch = Ord(',')) or (Ch = Ord(')')) then
+  begin
+    { 쉼표는 다음 파라미터 강조, 닫는 괄호는 바깥 호출로 복귀/종료 }
+    UpdateCallTip;
+    Exit;
+  end;
   if ((Ch >= Ord('A')) and (Ch <= Ord('Z'))) or
     ((Ch >= Ord('a')) and (Ch <= Ord('z'))) or
     ((Ch >= Ord('0')) and (Ch <= Ord('9'))) or (Ch = Ord('_')) or
@@ -3216,6 +3447,7 @@ begin
   AddItem(m, IDM_SETEXE, '컴파일러 경로 지정(&P)...');
   AddItem(m, IDM_RELOAD, '프로필 다시 읽기(&L)');
   AddItem(m, IDM_AUTOC_TOGGLE, '자동완성 자동 표시(&U)');
+  AddItem(m, IDM_CALLTIP_TOGGLE, '파라미터 힌트 표시(&H)');
   AppendMenuW(m, MF_SEPARATOR, 0, nil);
   AddItem(m, IDM_REGSVR, 'OCX/DLL 등록 (regsvr32)...');
   AddItem(m, IDM_OCXINFO, 'OCX/DLL 컨트롤 정보 조회 (CLSID/ProgID)...');
@@ -3284,6 +3516,7 @@ begin
   end;
   p := ComboProfile;
   Docs[Cur].Prof := p;
+  HideCallTip;
   ApplyStyles(p);
   ApplyLexer(p);
   UpdateStatus;
@@ -3358,6 +3591,7 @@ begin
     IDM_SELALL: if IsForm(Cur) then DesignerSelectAll else Sci(hSci, SCI_SELECTALL);
     IDM_AUTOC_SHOW: ShowAutoComplete(True);
     IDM_AUTOC_TOGGLE: ToggleAutoComplete;
+    IDM_CALLTIP_TOGGLE: ToggleParamHint;
     IDM_PACK: DoPack;
     IDM_BUILD, ID_BTN_BUILD: DoBuild(False);
     IDM_BUILDRUN, ID_BTN_RUN: DoBuild(True);
@@ -3489,7 +3723,22 @@ begin
         if hdr^.hwndFrom = hSci then
         begin
           case hdr^.code of
-            SCN_UPDATEUI: UpdateStatus;
+            SCN_UPDATEUI:
+              begin
+                UpdateStatus;
+                if CallTipActive then
+                  if Sci(hSci, SCI_CALLTIPACTIVE) = 0 then
+                  begin
+                    { Esc 등으로 Scintilla 쪽에서 닫혔으면 상태만 맞춘다 }
+                    CallTipActive := False;
+                    CallTipOpenPos := -1;
+                    CallTipText := '';
+                    CallTipParam := -1;
+                  end
+                  else
+                    { 커서가 호출 밖으로 나가면 닫히고, 안에서 움직이면 강조가 따라간다 }
+                    UpdateCallTip;
+              end;
             SCN_SAVEPOINTLEFT: if (not Switching) and (not IsForm(Cur)) then SetModified(Cur, True);
             SCN_SAVEPOINTREACHED: if (not Switching) and (not IsForm(Cur)) then SetModified(Cur, False);
             SCN_CHARADDED: EditorCharAdded(hdr^.ch);
@@ -3550,6 +3799,10 @@ begin
             CheckMenuItem(hMenuMain, IDM_AUTOC_TOGGLE, MF_BYCOMMAND or MF_CHECKED)
           else
             CheckMenuItem(hMenuMain, IDM_AUTOC_TOGGLE, MF_BYCOMMAND or MF_UNCHECKED);
+          if ParamHintEnabled then
+            CheckMenuItem(hMenuMain, IDM_CALLTIP_TOGGLE, MF_BYCOMMAND or MF_CHECKED)
+          else
+            CheckMenuItem(hMenuMain, IDM_CALLTIP_TOGGLE, MF_BYCOMMAND or MF_UNCHECKED);
         end;
         Exit;
       end;
@@ -3694,6 +3947,7 @@ begin
   SplashStatus('설정과 프로필 읽는 중...', 22);
   LoadSettings;
   AutoCompleteEnabled := Settings.GetInt('Editor', 'AutoComplete', 1) <> 0;
+  ParamHintEnabled := Settings.GetInt('Editor', 'ParamHint', 1) <> 0;
   OutH := S(Settings.GetInt('Window', 'OutH', 170));
   LoadProfiles(AppDir + 'profiles');
   MakeFonts;
