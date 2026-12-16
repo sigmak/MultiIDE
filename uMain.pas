@@ -11,7 +11,7 @@ implementation
 
 uses
   Windows, SysUtils, CommCtrl, CommDlg, ShellAPI, RegExpr,
-  uSci, uUtil, uIni, uProfile, uBuild, uDebug, uComplete, uFormModel, uCodeGen, uDesigner, uSplash;
+  uSci, uUtil, uIni, uProfile, uBuild, uDebug, uComplete, uFind, uFormModel, uCodeGen, uDesigner, uSplash;
 
 const
   CLS_MAIN = 'MultiIDEMainWnd';
@@ -32,12 +32,27 @@ const
   IDM_REGSVR = 164;  IDM_OCXINFO = 165;  IDM_NETTYPES = 166;
   IDM_AUTOC_TOGGLE = 167;
   IDM_CALLTIP_TOGGLE = 168;
+  IDM_FIND = 128;  IDM_REPLACE = 129;  IDM_FINDNEXT = 130;
+  IDM_FINDPREV = 131;  IDM_GOTOLINE = 132;
+  IDM_BM_TOGGLE = 133;  IDM_BM_NEXT = 134;  IDM_BM_PREV = 135;
+  IDM_BM_CLEAR = 136;
+
+  { 찾기/바꾸기·줄 이동 대화상자 컨트롤 }
+  IDC_FIND_COMBO = 301;  IDC_REPL_COMBO = 302;
+  IDC_FIND_NEXT = 303;  IDC_FIND_PREV = 304;
+  IDC_REPLACE_ONE = 305;  IDC_REPLACE_ALL = 306;
+  IDC_FIND_CASE = 307;  IDC_FIND_WORD = 308;  IDC_FIND_REGEX = 309;
+  IDC_FIND_CLOSE = 310;  IDC_FIND_STATUS = 311;
+  IDC_GOTO_EDIT = 321;  IDC_GOTO_OK = 322;  IDC_GOTO_CANCEL = 323;
+  CLS_FIND = 'MIDFindDlg';
+  CLS_GOTO = 'MIDGotoDlg';
   IDM_DBG_START = 151;  IDM_DBG_CONT = 152;  IDM_DBG_OVER = 153;
   IDM_DBG_IN = 154;  IDM_DBG_OUT = 155;  IDM_DBG_STOP = 156;
   IDM_DBG_BP = 157;  IDM_DBG_CLEARBP = 158;
 
   MARK_BP = 1;    { 중단점 마커 번호 }
   MARK_EXEC = 2;  { 현재 실행 줄 마커 번호 }
+  MARK_BOOKMARK = 3;  { 북마크 마커 번호 }
 
   ID_TIMER_DBG = 9001;      { 디버거 응답 워치독 타이머 }
   DBG_DRAIN_MAX = 200;      { 한 번의 메시지에서 처리할 디버거 출력 줄 상한 }
@@ -62,6 +77,7 @@ type
     Kind: Integer;             { 0 = 코드, 1 = 폼 디자이너(.mfm) }
     Form: TFormModel;
     CodePath: UnicodeString;   { 폼에 대응하는 소스 파일 }
+    Bookmarks: TBookmarkLines; { 북마크 줄 번호 (문서별) }
   end;
 
   TBreakpoint = record
@@ -163,6 +179,17 @@ var
   SigForceTick: QWord = 0;              { 정의 강제 재파싱을 한 마지막 시각 }
   BuiltinSigCache: TCompSignatures;     { 내장 시그니처 표 캐시 }
   BuiltinSigLang: Integer = -1;
+  { 찾기/바꾸기 대화상자 (모덜리스, 한 번 만들면 숨겼다 다시 쓴다) }
+  hFindDlg: HWND = 0;
+  hFindCombo, hReplCombo: HWND;
+  hFindCase, hFindWord, hFindRegex, hFindStatus: HWND;
+  hGotoDlg: HWND = 0;
+  hGotoEdit, hGotoLabel: HWND;
+  FindHistory: TFindHistory;            { 최근 찾은 문자열 (ide.ini 저장) }
+  ReplaceHistory: TFindHistory;         { 최근 바꾼 문자열 }
+  LastFindText: UnicodeString;          { 대화상자 없이 F3 로 찾을 때 사용 }
+  LastReplaceText: UnicodeString;
+  LastFindOpt: TFindOptions;
 
 function S(X: Integer): Integer;
 begin
@@ -198,6 +225,8 @@ procedure LaunchDebugger(const Path: UnicodeString; ProfIdx: Integer); forward;
 procedure DebugStop; forward;
 procedure InvalidateCompCache; forward;
 procedure HideCallTip; forward;
+procedure RefreshBookmarkMarkers; forward;
+procedure SyncBookmarksFromEditor; forward;
 
 procedure LoadSettings;
 var
@@ -268,9 +297,14 @@ begin
   Sci(hSci, SCI_MARKERDEFINE, MARK_EXEC, SC_MARK_ARROW);
   Sci(hSci, SCI_MARKERSETFORE, MARK_EXEC, RGBc(0, 0, 0));
   Sci(hSci, SCI_MARKERSETBACK, MARK_EXEC, RGBc(255, 210, 0));
+  { 북마크는 파란 책갈피 모양으로 중단점(빨간 원)과 구분한다 }
+  Sci(hSci, SCI_MARKERDEFINE, MARK_BOOKMARK, SC_MARK_BOOKMARK);
+  Sci(hSci, SCI_MARKERSETFORE, MARK_BOOKMARK, RGBc(0, 80, 160));
+  Sci(hSci, SCI_MARKERSETBACK, MARK_BOOKMARK, RGBc(80, 170, 255));
   Sci(hSci, SCI_SETMARGINTYPEN, 1, SC_MARGIN_SYMBOL);
   Sci(hSci, SCI_SETMARGINWIDTHN, 1, S(16));
-  Sci(hSci, SCI_SETMARGINMASKN, 1, (1 shl MARK_BP) or (1 shl MARK_EXEC));
+  Sci(hSci, SCI_SETMARGINMASKN, 1,
+    (1 shl MARK_BP) or (1 shl MARK_EXEC) or (1 shl MARK_BOOKMARK));
   Sci(hSci, SCI_SETMARGINSENSITIVEN, 1, 1);
 end;
 
@@ -404,6 +438,8 @@ begin
   begin
     Docs[Cur].CaretPos := Sci(hSci, SCI_GETCURRENTPOS);
     Docs[Cur].TopLine := Sci(hSci, SCI_GETFIRSTVISIBLELINE);
+    { 편집으로 줄이 밀렸을 수 있어 마커 위치를 문서 북마크에 되읽는다 }
+    SyncBookmarksFromEditor;
   end;
 end;
 
@@ -441,7 +477,11 @@ begin
   DoLayout;
   UpdateCaption;
   UpdateStatus;
-  if Docs[Idx].Kind = 0 then RefreshDebugMarkers;
+  if Docs[Idx].Kind = 0 then
+  begin
+    RefreshDebugMarkers;
+    RefreshBookmarkMarkers;
+  end;
   if Docs[Idx].Kind = 1 then DesignerFocus else SetFocus(hSci);
 end;
 
@@ -3388,6 +3428,706 @@ begin
     ShowAutoComplete(False);
 end;
 
+{ ---------------------------------------------------------------- 찾기/바꾸기/북마크 }
+
+function WindowTextOf(h: HWND): UnicodeString;
+var
+  n: Integer;
+begin
+  Result := '';
+  if h = 0 then Exit;
+  n := GetWindowTextLengthW(h);
+  if n <= 0 then Exit;
+  SetLength(Result, n);
+  GetWindowTextW(h, PWideChar(Result), n + 1);
+end;
+
+function EditorReadyForFind(ShowMsg: Boolean): Boolean;
+begin
+  Result := False;
+  if (Cur < 0) or (Cur > High(Docs)) or (hSci = 0) then Exit;
+  if Docs[Cur].Kind = 1 then
+  begin
+    if ShowMsg then
+      Msg('폼 디자이너에서는 찾을 수 없습니다. F12로 소스 화면으로 전환하세요.');
+    Exit;
+  end;
+  Result := True;
+end;
+
+{ 찾기 결과 안내: 상태줄과 대화상자 상태 표시를 함께 갱신한다 }
+procedure SetFindStatus(const T: UnicodeString);
+begin
+  SetStatus(0, '  ' + T);
+  if hFindStatus <> 0 then
+    SetWindowTextW(hFindStatus, PWideChar(T));
+end;
+
+procedure SaveFindHistory;
+var
+  i: Integer;
+begin
+  for i := 0 to FIND_HISTORY_MAX - 1 do
+  begin
+    if i <= High(FindHistory) then
+      Settings.SetValue('Find', 'Find' + IntToStr(i), FindHistory[i])
+    else
+      Settings.SetValue('Find', 'Find' + IntToStr(i), '');
+    if i <= High(ReplaceHistory) then
+      Settings.SetValue('Find', 'Replace' + IntToStr(i), ReplaceHistory[i])
+    else
+      Settings.SetValue('Find', 'Replace' + IntToStr(i), '');
+  end;
+  SaveSettings;
+end;
+
+procedure LoadFindHistory;
+var
+  i: Integer;
+  s: UnicodeString;
+begin
+  SetLength(FindHistory, 0);
+  SetLength(ReplaceHistory, 0);
+  { 저장된 순서(최근 것이 앞)를 유지하려고 뒤에서부터 넣는다 }
+  for i := FIND_HISTORY_MAX - 1 downto 0 do
+  begin
+    s := Settings.Get('Find', 'Find' + IntToStr(i), '');
+    if s <> '' then FindHistoryAdd(FindHistory, s);
+    s := Settings.Get('Find', 'Replace' + IntToStr(i), '');
+    if s <> '' then FindHistoryAdd(ReplaceHistory, s);
+  end;
+  if Length(FindHistory) > 0 then LastFindText := FindHistory[0];
+  if Length(ReplaceHistory) > 0 then LastReplaceText := ReplaceHistory[0];
+end;
+
+procedure FillHistoryCombo(hCombo: HWND; const History: TFindHistory;
+  const CurrentText: UnicodeString);
+var
+  i: Integer;
+begin
+  if hCombo = 0 then Exit;
+  SendMessageW(hCombo, CB_RESETCONTENT, 0, 0);
+  for i := 0 to High(History) do
+    SendMessageW(hCombo, CB_ADDSTRING, 0, LPARAM(PWideChar(History[i])));
+  SetWindowTextW(hCombo, PWideChar(CurrentText));
+end;
+
+{ 마지막 찾기/바꾸기 문자열을 기록에 남기고 ide.ini 에 저장한다 }
+procedure RecordFindTexts;
+var
+  changed: Boolean;
+begin
+  changed := False;
+  if (LastFindText <> '') and
+    ((Length(FindHistory) = 0) or (FindHistory[0] <> LastFindText)) then
+  begin
+    FindHistoryAdd(FindHistory, LastFindText);
+    changed := True;
+  end;
+  if (LastReplaceText <> '') and
+    ((Length(ReplaceHistory) = 0) or (ReplaceHistory[0] <> LastReplaceText)) then
+  begin
+    FindHistoryAdd(ReplaceHistory, LastReplaceText);
+    changed := True;
+  end;
+  if not changed then Exit;
+  SaveFindHistory;
+  { 입력 중인 콤보를 다시 채우면 편집 위치가 튀므로, 포커스가 없을 때만 갱신 }
+  if (hFindCombo <> 0) and (GetFocus <> hFindCombo) then
+    FillHistoryCombo(hFindCombo, FindHistory, LastFindText);
+  if (hReplCombo <> 0) and (GetFocus <> hReplCombo) then
+    FillHistoryCombo(hReplCombo, ReplaceHistory, LastReplaceText);
+end;
+
+{ 대화상자가 열려 있으면 현재 입력/옵션을 마지막 상태로 읽어 온다 }
+procedure ReadFindState;
+begin
+  if hFindDlg = 0 then Exit;
+  LastFindText := WindowTextOf(hFindCombo);
+  LastReplaceText := WindowTextOf(hReplCombo);
+  LastFindOpt.MatchCase :=
+    SendMessageW(hFindCase, BM_GETCHECK, 0, 0) = BST_CHECKED;
+  LastFindOpt.WholeWord :=
+    SendMessageW(hFindWord, BM_GETCHECK, 0, 0) = BST_CHECKED;
+  LastFindOpt.Regex :=
+    SendMessageW(hFindRegex, BM_GETCHECK, 0, 0) = BST_CHECKED;
+end;
+
+function SciFindInRange(const Needle: RawByteString; Flags: Integer;
+  TargetStart, TargetEnd: LRESULT; out MatchStart, MatchEnd: LRESULT): Boolean;
+begin
+  Sci(hSci, SCI_SETSEARCHFLAGS, Flags);
+  Sci(hSci, SCI_SETTARGETSTART, TargetStart);
+  Sci(hSci, SCI_SETTARGETEND, TargetEnd);
+  Result := SendStr(hSci, SCI_SEARCHINTARGET, Length(Needle), Needle) >= 0;
+  if Result then
+  begin
+    MatchStart := Sci(hSci, SCI_GETTARGETSTART);
+    MatchEnd := Sci(hSci, SCI_GETTARGETEND);
+  end
+  else
+  begin
+    MatchStart := -1;
+    MatchEnd := -1;
+  end;
+end;
+
+procedure SelectMatch(MatchStart, MatchEnd: LRESULT);
+begin
+  Sci(hSci, SCI_SETSEL, MatchStart, MatchEnd);
+  Sci(hSci, SCI_SCROLLCARET);
+end;
+
+function DoFind(Forward: Boolean): Boolean;
+var
+  needle: RawByteString;
+  flags, attempt, ts, te: Integer;
+  docLen, selStart, selEnd, ms, me: LRESULT;
+begin
+  Result := False;
+  ReadFindState;
+  if not EditorReadyForFind(False) then
+  begin
+    SetFindStatus('폼 디자이너에서는 찾을 수 없습니다. F12로 소스 화면으로 전환하세요.');
+    Exit;
+  end;
+  if LastFindText = '' then
+  begin
+    SetFindStatus('찾을 문자열을 입력하세요.');
+    Exit;
+  end;
+  RecordFindTexts;
+  needle := WideToBytesCP(LastFindText, Docs[Cur].CodePage);
+  if needle = '' then
+  begin
+    SetFindStatus('찾을 문자열을 현재 문서 인코딩으로 바꿀 수 없습니다.');
+    Exit;
+  end;
+  flags := FindSearchFlags(LastFindOpt);
+  docLen := Sci(hSci, SCI_GETLENGTH);
+  selStart := Sci(hSci, SCI_GETSELECTIONSTART);
+  selEnd := Sci(hSci, SCI_GETSELECTIONEND);
+  for attempt := 0 to 1 do
+  begin
+    if not FindPlan(Integer(docLen), Integer(selStart), Integer(selEnd),
+      Forward, attempt, ts, te) then
+      Continue;
+    if SciFindInRange(needle, flags, ts, te, ms, me) then
+    begin
+      SelectMatch(ms, me);
+      if attempt = 1 then
+      begin
+        if Forward then
+          SetFindStatus('문서 처음으로 돌아가 찾음: 줄 ' +
+            IntToStr(Sci(hSci, SCI_LINEFROMPOSITION, ms) + 1))
+        else
+          SetFindStatus('문서 끝으로 돌아가 찾음: 줄 ' +
+            IntToStr(Sci(hSci, SCI_LINEFROMPOSITION, ms) + 1));
+      end
+      else
+        SetFindStatus('찾음: 줄 ' +
+          IntToStr(Sci(hSci, SCI_LINEFROMPOSITION, ms) + 1));
+      Exit(True);
+    end;
+  end;
+  if LastFindOpt.Regex then
+    SetFindStatus('찾을 수 없습니다: ' + LastFindText +
+      ' (정규식이 잘못됐을 수도 있습니다)')
+  else
+    SetFindStatus('찾을 수 없습니다: ' + LastFindText);
+  MessageBeep(MB_ICONINFORMATION);
+end;
+
+{ 대상 구간을 바꿀 문자열로 교체하고 교체 후 끝 위치를 돌려준다.
+  정규식이면 \1 같은 캡처 참조를 해석한다 }
+function ReplaceTargetRange(MatchStart, MatchEnd: LRESULT;
+  const Replacement: RawByteString; Regex: Boolean): LRESULT;
+begin
+  Sci(hSci, SCI_SETTARGETSTART, MatchStart);
+  Sci(hSci, SCI_SETTARGETEND, MatchEnd);
+  if Regex then
+    SendStr(hSci, SCI_REPLACETARGETRE, Length(Replacement), Replacement)
+  else
+    SendStr(hSci, SCI_REPLACETARGET, Length(Replacement), Replacement);
+  Result := Sci(hSci, SCI_GETTARGETEND);
+end;
+
+procedure ReplaceOne;
+var
+  needle, repl: RawByteString;
+  flags: Integer;
+  selStart, selEnd, ms, me, newEnd: LRESULT;
+begin
+  ReadFindState;
+  if not EditorReadyForFind(False) then
+  begin
+    SetFindStatus('폼 디자이너에서는 바꿀 수 없습니다. F12로 소스 화면으로 전환하세요.');
+    Exit;
+  end;
+  if LastFindText = '' then
+  begin
+    SetFindStatus('찾을 문자열을 입력하세요.');
+    Exit;
+  end;
+  RecordFindTexts;
+  needle := WideToBytesCP(LastFindText, Docs[Cur].CodePage);
+  repl := WideToBytesCP(LastReplaceText, Docs[Cur].CodePage);
+  flags := FindSearchFlags(LastFindOpt);
+  selStart := Sci(hSci, SCI_GETSELECTIONSTART);
+  selEnd := Sci(hSci, SCI_GETSELECTIONEND);
+  { 현재 선택이 찾을 내용과 정확히 일치할 때만 교체하고, 아니면 다음을 찾는다 }
+  if SciFindInRange(needle, flags, selStart, selEnd, ms, me) and
+    (ms = selStart) and (me = selEnd) then
+  begin
+    newEnd := ReplaceTargetRange(ms, me, repl, LastFindOpt.Regex);
+    InvalidateCompCache;
+    Sci(hSci, SCI_SETSEL, newEnd, newEnd);
+    if not DoFind(True) then
+      SetFindStatus('바꿨습니다. 더 이상 찾을 수 없습니다: ' + LastFindText);
+  end
+  else
+    DoFind(True);
+end;
+
+procedure ReplaceAll;
+var
+  needle, repl: RawByteString;
+  flags, count: Integer;
+  pos, docLen, ms, me, newEnd, lastEnd: LRESULT;
+  started: Boolean;
+begin
+  ReadFindState;
+  if not EditorReadyForFind(False) then
+  begin
+    SetFindStatus('폼 디자이너에서는 바꿀 수 없습니다. F12로 소스 화면으로 전환하세요.');
+    Exit;
+  end;
+  if LastFindText = '' then
+  begin
+    SetFindStatus('찾을 문자열을 입력하세요.');
+    Exit;
+  end;
+  RecordFindTexts;
+  needle := WideToBytesCP(LastFindText, Docs[Cur].CodePage);
+  repl := WideToBytesCP(LastReplaceText, Docs[Cur].CodePage);
+  if needle = '' then
+  begin
+    SetFindStatus('찾을 문자열을 현재 문서 인코딩으로 바꿀 수 없습니다.');
+    Exit;
+  end;
+  flags := FindSearchFlags(LastFindOpt);
+  pos := 0;
+  count := 0;
+  lastEnd := -1;
+  started := False;
+  while count < 1000000 do
+  begin
+    docLen := Sci(hSci, SCI_GETLENGTH);
+    if pos > docLen then Break;
+    if not SciFindInRange(needle, flags, pos, docLen, ms, me) then Break;
+    if not started then
+    begin
+      { 모두 바꾸기를 실행 취소 한 번으로 되돌릴 수 있게 묶는다 }
+      Sci(hSci, SCI_BEGINUNDOACTION);
+      started := True;
+    end;
+    newEnd := ReplaceTargetRange(ms, me, repl, LastFindOpt.Regex);
+    Inc(count);
+    lastEnd := newEnd;
+    if me = ms then
+    begin
+      { 빈 일치: 다음 문자 위치로 전진해 무한 반복을 막는다 }
+      pos := Sci(hSci, SCI_POSITIONAFTER, newEnd);
+      if pos <= newEnd then pos := newEnd + 1;
+    end
+    else
+      pos := FindAdvanceAfterReplace(Integer(ms), Integer(me - ms),
+        Integer(newEnd - ms));
+  end;
+  if started then
+  begin
+    Sci(hSci, SCI_ENDUNDOACTION);
+    InvalidateCompCache;
+    if lastEnd >= 0 then SelectMatch(lastEnd, lastEnd);
+  end;
+  if count > 0 then
+    SetFindStatus(IntToStr(count) + '개를 바꿨습니다.')
+  else if LastFindOpt.Regex then
+    SetFindStatus('바꿀 내용이 없습니다: ' + LastFindText +
+      ' (정규식이 잘못됐을 수도 있습니다)')
+  else
+    SetFindStatus('바꿀 내용이 없습니다: ' + LastFindText);
+end;
+
+{ ---------------------------------------------------------------- 북마크 }
+
+procedure RefreshBookmarkMarkers;
+var
+  i: Integer;
+  lineCount: LRESULT;
+begin
+  if (Cur < 0) or (Cur > High(Docs)) or (Docs[Cur].Kind <> 0) or
+    (hSci = 0) then Exit;
+  Sci(hSci, SCI_MARKERDELETEALL, MARK_BOOKMARK);
+  lineCount := Sci(hSci, SCI_GETLINECOUNT);
+  for i := 0 to High(Docs[Cur].Bookmarks) do
+    if (Docs[Cur].Bookmarks[i] >= 1) and
+      (Docs[Cur].Bookmarks[i] <= lineCount) then
+      Sci(hSci, SCI_MARKERADD, Docs[Cur].Bookmarks[i] - 1, MARK_BOOKMARK);
+end;
+
+{ 편집으로 밀린 마커 위치를 현재 문서의 북마크 목록에 되읽는다 }
+procedure SyncBookmarksFromEditor;
+var
+  ln: LRESULT;
+  lines: TBookmarkLines;
+begin
+  if (Cur < 0) or (Cur > High(Docs)) or (Docs[Cur].Kind <> 0) or
+    (hSci = 0) then Exit;
+  SetLength(lines, 0);
+  ln := Sci(hSci, SCI_MARKERNEXT, 0, 1 shl MARK_BOOKMARK);
+  while ln >= 0 do
+  begin
+    SetLength(lines, Length(lines) + 1);
+    lines[High(lines)] := Integer(ln) + 1;
+    ln := Sci(hSci, SCI_MARKERNEXT, ln + 1, 1 shl MARK_BOOKMARK);
+  end;
+  Docs[Cur].Bookmarks := lines;
+end;
+
+procedure GotoLineNo(LineNo: Integer);
+begin
+  Sci(hSci, SCI_GOTOLINE, LineNo - 1);
+  Sci(hSci, SCI_SCROLLCARET);
+  UpdateStatus;
+end;
+
+procedure ToggleBookmarkCmd;
+var
+  line: Integer;
+begin
+  if not EditorReadyForFind(True) then Exit;
+  line := Integer(Sci(hSci, SCI_LINEFROMPOSITION,
+    Sci(hSci, SCI_GETCURRENTPOS))) + 1;
+  if BookmarkToggle(Docs[Cur].Bookmarks, line) then
+    SetStatus(0, '  북마크 설정: 줄 ' + IntToStr(line))
+  else
+    SetStatus(0, '  북마크 해제: 줄 ' + IntToStr(line));
+  RefreshBookmarkMarkers;
+end;
+
+procedure NextBookmarkCmd(Forward: Boolean);
+var
+  curLine, line: Integer;
+  wrapped: Boolean;
+begin
+  if not EditorReadyForFind(True) then Exit;
+  SyncBookmarksFromEditor;
+  curLine := Integer(Sci(hSci, SCI_LINEFROMPOSITION,
+    Sci(hSci, SCI_GETCURRENTPOS))) + 1;
+  if not BookmarkNext(Docs[Cur].Bookmarks, curLine, Forward, line, wrapped) then
+  begin
+    SetStatus(0, '  북마크가 없습니다. Alt+F2로 설정하세요.');
+    MessageBeep(MB_ICONINFORMATION);
+    Exit;
+  end;
+  GotoLineNo(line);
+  if wrapped then
+    if Forward then
+      SetStatus(0, '  처음 북마크로 돌아감: 줄 ' + IntToStr(line))
+    else
+      SetStatus(0, '  마지막 북마크로 돌아감: 줄 ' + IntToStr(line));
+end;
+
+procedure ClearBookmarksCmd;
+var
+  n: Integer;
+begin
+  if not EditorReadyForFind(True) then Exit;
+  n := Length(Docs[Cur].Bookmarks);
+  SetLength(Docs[Cur].Bookmarks, 0);
+  RefreshBookmarkMarkers;
+  SetStatus(0, '  북마크 ' + IntToStr(n) + '개를 모두 해제했습니다.');
+end;
+
+{ ---------------------------------------------------------------- 찾기/줄 이동 대화상자 }
+
+function MkDlgChild(Parent: HWND; const Cls, Txt: UnicodeString;
+  Style: DWORD; Id, X, Y, W, H: Integer; ExStyle: DWORD = 0): HWND;
+begin
+  Result := CreateWindowExW(ExStyle, PWideChar(Cls), PWideChar(Txt),
+    WS_CHILD or WS_VISIBLE or Style, S(X), S(Y), S(W), S(H),
+    Parent, HMENU(PtrUInt(Id)), HInstance, nil);
+  if (Result <> 0) and (UIFont <> 0) then
+    SendMessageW(Result, WM_SETFONT, WPARAM(UIFont), 1);
+end;
+
+function SelectedEditorText: UnicodeString;
+var
+  selStart, selEnd, got: LRESULT;
+  buf: RawByteString;
+begin
+  Result := '';
+  if not EditorReadyForFind(False) then Exit;
+  selStart := Sci(hSci, SCI_GETSELECTIONSTART);
+  selEnd := Sci(hSci, SCI_GETSELECTIONEND);
+  if (selEnd <= selStart) or (selEnd - selStart > 1000) then Exit;
+  SetLength(buf, selEnd - selStart + 1);
+  got := Sci(hSci, SCI_GETSELTEXT, 0, LPARAM(PAnsiChar(buf)));
+  if got <= 0 then Exit;
+  SetLength(buf, got);
+  Result := BytesToWideCP(buf, Docs[Cur].CodePage);
+  { 여러 줄 선택은 찾을 문자열 초기값으로 쓰지 않는다 }
+  if (Pos(#10, Result) > 0) or (Pos(#13, Result) > 0) then
+    Result := '';
+end;
+
+procedure HideFindDialog;
+begin
+  if hFindDlg <> 0 then ShowWindow(hFindDlg, SW_HIDE);
+  if EditorReadyForFind(False) then SetFocus(hSci);
+end;
+
+function FindDlgProc(Wnd: HWND; AMsg: UINT; WP: WPARAM; LP: LPARAM): LRESULT; stdcall;
+begin
+  Result := 0;
+  case AMsg of
+    WM_COMMAND:
+      begin
+        case LoWord(WP) of
+          IDC_FIND_NEXT, IDOK: DoFind(True);
+          IDC_FIND_PREV: DoFind(False);
+          IDC_REPLACE_ONE: ReplaceOne;
+          IDC_REPLACE_ALL: ReplaceAll;
+          IDC_FIND_CLOSE, IDCANCEL: HideFindDialog;
+          IDC_FIND_CASE, IDC_FIND_WORD, IDC_FIND_REGEX: ReadFindState;
+        end;
+        Exit;
+      end;
+    WM_CLOSE:
+      begin
+        HideFindDialog;
+        Exit;
+      end;
+    WM_DESTROY:
+      begin
+        hFindDlg := 0;
+        hFindCombo := 0;
+        hReplCombo := 0;
+        hFindStatus := 0;
+        Exit;
+      end;
+  end;
+  Result := DefWindowProcW(Wnd, AMsg, WP, LP);
+end;
+
+procedure EnsureFindDialog;
+var
+  wc: WNDCLASSW;
+  r: TRect;
+  x, y, w, h: Integer;
+begin
+  if hFindDlg <> 0 then Exit;
+  FillChar(wc, SizeOf(wc), 0);
+  wc.style := CS_HREDRAW or CS_VREDRAW;
+  wc.lpfnWndProc := @FindDlgProc;
+  wc.hInstance := HInstance;
+  wc.hCursor := LoadCursor(0, IDC_ARROW);
+  wc.hbrBackground := HBRUSH(COLOR_BTNFACE + 1);
+  wc.lpszClassName := CLS_FIND;
+  RegisterClassW(wc);
+  w := S(470);
+  h := S(215);
+  GetWindowRect(hMain, r);
+  x := r.Right - w - S(24);
+  if x < 0 then x := S(24);
+  y := r.Top + S(60);
+  hFindDlg := CreateWindowExW(WS_EX_TOOLWINDOW, CLS_FIND, '찾기/바꾸기',
+    WS_POPUP or WS_CAPTION or WS_SYSMENU, x, y, w, h,
+    hMain, 0, HInstance, nil);
+  if hFindDlg = 0 then Exit;
+  MkDlgChild(hFindDlg, 'STATIC', '찾을 내용:', SS_CENTERIMAGE_, 0,
+    12, 12, 70, 24);
+  hFindCombo := MkDlgChild(hFindDlg, 'COMBOBOX', '',
+    CBS_DROPDOWN or WS_VSCROLL or WS_TABSTOP, IDC_FIND_COMBO,
+    86, 10, 368, 200);
+  MkDlgChild(hFindDlg, 'STATIC', '바꿀 내용:', SS_CENTERIMAGE_, 0,
+    12, 44, 70, 24);
+  hReplCombo := MkDlgChild(hFindDlg, 'COMBOBOX', '',
+    CBS_DROPDOWN or WS_VSCROLL or WS_TABSTOP, IDC_REPL_COMBO,
+    86, 42, 368, 200);
+  hFindCase := MkDlgChild(hFindDlg, 'BUTTON', '대소문자 구분',
+    BS_AUTOCHECKBOX or WS_TABSTOP, IDC_FIND_CASE, 86, 76, 110, 24);
+  hFindWord := MkDlgChild(hFindDlg, 'BUTTON', '단어 단위',
+    BS_AUTOCHECKBOX or WS_TABSTOP, IDC_FIND_WORD, 200, 76, 90, 24);
+  hFindRegex := MkDlgChild(hFindDlg, 'BUTTON', '정규식',
+    BS_AUTOCHECKBOX or WS_TABSTOP, IDC_FIND_REGEX, 294, 76, 90, 24);
+  MkDlgChild(hFindDlg, 'BUTTON', '다음 찾기',
+    BS_DEFPUSHBUTTON or WS_TABSTOP, IDC_FIND_NEXT, 12, 110, 84, 28);
+  MkDlgChild(hFindDlg, 'BUTTON', '이전 찾기',
+    BS_PUSHBUTTON or WS_TABSTOP, IDC_FIND_PREV, 102, 110, 84, 28);
+  MkDlgChild(hFindDlg, 'BUTTON', '바꾸기',
+    BS_PUSHBUTTON or WS_TABSTOP, IDC_REPLACE_ONE, 192, 110, 84, 28);
+  MkDlgChild(hFindDlg, 'BUTTON', '모두 바꾸기',
+    BS_PUSHBUTTON or WS_TABSTOP, IDC_REPLACE_ALL, 282, 110, 96, 28);
+  MkDlgChild(hFindDlg, 'BUTTON', '닫기',
+    BS_PUSHBUTTON or WS_TABSTOP, IDC_FIND_CLOSE, 384, 110, 70, 28);
+  hFindStatus := MkDlgChild(hFindDlg, 'STATIC', '', SS_CENTERIMAGE_,
+    IDC_FIND_STATUS, 12, 148, 442, 24);
+end;
+
+procedure ShowFindDialog(ReplaceFocus: Boolean);
+var
+  sel: UnicodeString;
+begin
+  if not EditorReadyForFind(True) then Exit;
+  EnsureFindDialog;
+  if hFindDlg = 0 then Exit;
+  { 대화상자에서 입력 중일 때 다시 열면 입력 내용을 유지한다 }
+  if (GetFocus = hFindCombo) or (GetFocus = hReplCombo) then
+    ReadFindState
+  else
+  begin
+    sel := SelectedEditorText;
+    if sel <> '' then LastFindText := sel;
+  end;
+  FillHistoryCombo(hFindCombo, FindHistory, LastFindText);
+  FillHistoryCombo(hReplCombo, ReplaceHistory, LastReplaceText);
+  SendMessageW(hFindCase, BM_SETCHECK, Ord(LastFindOpt.MatchCase), 0);
+  SendMessageW(hFindWord, BM_SETCHECK, Ord(LastFindOpt.WholeWord), 0);
+  SendMessageW(hFindRegex, BM_SETCHECK, Ord(LastFindOpt.Regex), 0);
+  SetWindowTextW(hFindStatus, '');
+  ShowWindow(hFindDlg, SW_SHOW);
+  SetForegroundWindow(hFindDlg);
+  if ReplaceFocus then
+  begin
+    SetFocus(hReplCombo);
+    SendMessageW(hReplCombo, CB_SETEDITSEL, 0, LPARAM(PtrInt($FFFF0000)));
+  end
+  else
+  begin
+    SetFocus(hFindCombo);
+    SendMessageW(hFindCombo, CB_SETEDITSEL, 0, LPARAM(PtrInt($FFFF0000)));
+  end;
+end;
+
+{ F3/Shift+F3: 대화상자가 없어도 마지막 찾기 문자열로 계속 찾는다 }
+procedure FindNextCmd(Forward: Boolean);
+begin
+  ReadFindState;
+  if LastFindText = '' then
+    ShowFindDialog(False)
+  else
+    DoFind(Forward);
+end;
+
+procedure HideGotoDialog;
+begin
+  if hGotoDlg <> 0 then ShowWindow(hGotoDlg, SW_HIDE);
+  if EditorReadyForFind(False) then SetFocus(hSci);
+end;
+
+procedure GotoDialogOk;
+var
+  lineNo, lineCount: Integer;
+begin
+  if not EditorReadyForFind(False) then
+  begin
+    HideGotoDialog;
+    Exit;
+  end;
+  lineCount := Integer(Sci(hSci, SCI_GETLINECOUNT));
+  if FindParseLineNo(WindowTextOf(hGotoEdit), lineCount, lineNo) then
+  begin
+    HideGotoDialog;
+    GotoLineNo(lineNo);
+  end
+  else
+  begin
+    SetWindowTextW(hGotoLabel,
+      PWideChar('줄 번호를 입력하세요 (1 - ' + IntToStr(lineCount) + '):'));
+    MessageBeep(MB_ICONEXCLAMATION);
+    SetFocus(hGotoEdit);
+    SendMessageW(hGotoEdit, EM_SETSEL, 0, -1);
+  end;
+end;
+
+function GotoDlgProc(Wnd: HWND; AMsg: UINT; WP: WPARAM; LP: LPARAM): LRESULT; stdcall;
+begin
+  Result := 0;
+  case AMsg of
+    WM_COMMAND:
+      begin
+        case LoWord(WP) of
+          IDC_GOTO_OK, IDOK: GotoDialogOk;
+          IDC_GOTO_CANCEL, IDCANCEL: HideGotoDialog;
+        end;
+        Exit;
+      end;
+    WM_CLOSE:
+      begin
+        HideGotoDialog;
+        Exit;
+      end;
+    WM_DESTROY:
+      begin
+        hGotoDlg := 0;
+        hGotoEdit := 0;
+        hGotoLabel := 0;
+        Exit;
+      end;
+  end;
+  Result := DefWindowProcW(Wnd, AMsg, WP, LP);
+end;
+
+procedure ShowGotoDialog;
+var
+  wc: WNDCLASSW;
+  r: TRect;
+  x, y, w, h, curLine, lineCount: Integer;
+begin
+  if not EditorReadyForFind(True) then Exit;
+  if hGotoDlg = 0 then
+  begin
+    FillChar(wc, SizeOf(wc), 0);
+    wc.style := CS_HREDRAW or CS_VREDRAW;
+    wc.lpfnWndProc := @GotoDlgProc;
+    wc.hInstance := HInstance;
+    wc.hCursor := LoadCursor(0, IDC_ARROW);
+    wc.hbrBackground := HBRUSH(COLOR_BTNFACE + 1);
+    wc.lpszClassName := CLS_GOTO;
+    RegisterClassW(wc);
+    w := S(300);
+    h := S(125);
+    GetWindowRect(hMain, r);
+    x := r.Left + (r.Right - r.Left - w) div 2;
+    y := r.Top + S(90);
+    hGotoDlg := CreateWindowExW(WS_EX_TOOLWINDOW, CLS_GOTO, '줄 이동',
+      WS_POPUP or WS_CAPTION or WS_SYSMENU, x, y, w, h,
+      hMain, 0, HInstance, nil);
+    if hGotoDlg = 0 then Exit;
+    hGotoLabel := MkDlgChild(hGotoDlg, 'STATIC', '줄 번호:',
+      SS_CENTERIMAGE_, 0, 12, 10, 264, 24);
+    hGotoEdit := MkDlgChild(hGotoDlg, 'EDIT', '',
+      ES_AUTOHSCROLL or ES_NUMBER or WS_BORDER or WS_TABSTOP,
+      IDC_GOTO_EDIT, 12, 40, 120, 26, WS_EX_CLIENTEDGE);
+    MkDlgChild(hGotoDlg, 'BUTTON', '이동',
+      BS_DEFPUSHBUTTON or WS_TABSTOP, IDC_GOTO_OK, 142, 40, 62, 26);
+    MkDlgChild(hGotoDlg, 'BUTTON', '취소',
+      BS_PUSHBUTTON or WS_TABSTOP, IDC_GOTO_CANCEL, 212, 40, 62, 26);
+  end;
+  curLine := Integer(Sci(hSci, SCI_LINEFROMPOSITION,
+    Sci(hSci, SCI_GETCURRENTPOS))) + 1;
+  lineCount := Integer(Sci(hSci, SCI_GETLINECOUNT));
+  SetWindowTextW(hGotoLabel,
+    PWideChar('줄 번호 (1 - ' + IntToStr(lineCount) + '):'));
+  SetWindowTextW(hGotoEdit, PWideChar(IntToStr(curLine)));
+  ShowWindow(hGotoDlg, SW_SHOW);
+  SetForegroundWindow(hGotoDlg);
+  SetFocus(hGotoEdit);
+  SendMessageW(hGotoEdit, EM_SETSEL, 0, -1);
+end;
+
 { ---------------------------------------------------------------- 메뉴 }
 
 procedure AddItem(M: HMENU; Id: Integer; const T: UnicodeString);
@@ -3420,6 +4160,17 @@ begin
   AddItem(m, IDM_PASTE, '붙여넣기(&P)' + #9 + 'Ctrl+V');
   AppendMenuW(m, MF_SEPARATOR, 0, nil);
   AddItem(m, IDM_SELALL, '모두 선택(&A)' + #9 + 'Ctrl+A');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
+  AddItem(m, IDM_FIND, '찾기(&F)...' + #9 + 'Ctrl+F');
+  AddItem(m, IDM_REPLACE, '바꾸기(&H)...' + #9 + 'Ctrl+H');
+  AddItem(m, IDM_FINDNEXT, '다음 찾기(&N)' + #9 + 'F3');
+  AddItem(m, IDM_FINDPREV, '이전 찾기(&P)' + #9 + 'Shift+F3');
+  AddItem(m, IDM_GOTOLINE, '줄 이동(&G)...' + #9 + 'Ctrl+G');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
+  AddItem(m, IDM_BM_TOGGLE, '북마크 설정/해제(&M)' + #9 + 'Alt+F2');
+  AddItem(m, IDM_BM_NEXT, '다음 북마크' + #9 + 'F2');
+  AddItem(m, IDM_BM_PREV, '이전 북마크' + #9 + 'Shift+F2');
+  AddItem(m, IDM_BM_CLEAR, '모든 북마크 해제');
   AppendMenuW(m, MF_SEPARATOR, 0, nil);
   AddItem(m, IDM_AUTOC_SHOW, '자동완성 표시(&O)' + #9 + 'Ctrl+Space');
   AppendMenuW(mb, MF_POPUP, m, '편집(&E)');
@@ -3461,7 +4212,7 @@ end;
 
 procedure MakeAccel;
 var
-  a: array[0..18] of ACCEL;
+  a: array[0..26] of ACCEL;
   procedure A1(i: Integer; Virt: Byte; Key, Cmd: Word);
   begin
     a[i].fVirt := Virt or FVIRTKEY;
@@ -3488,6 +4239,14 @@ begin
   A1(16, FSHIFT, VK_F11, IDM_DBG_OUT);
   A1(17, FCONTROL, Ord('B'), IDM_DBG_BP);
   A1(18, FCONTROL, VK_SPACE, IDM_AUTOC_SHOW);
+  A1(19, FCONTROL, Ord('F'), IDM_FIND);
+  A1(20, FCONTROL, Ord('H'), IDM_REPLACE);
+  A1(21, 0, VK_F3, IDM_FINDNEXT);
+  A1(22, FSHIFT, VK_F3, IDM_FINDPREV);
+  A1(23, FCONTROL, Ord('G'), IDM_GOTOLINE);
+  A1(24, FALT, VK_F2, IDM_BM_TOGGLE);
+  A1(25, 0, VK_F2, IDM_BM_NEXT);
+  A1(26, FSHIFT, VK_F2, IDM_BM_PREV);
   hAccel := CreateAcceleratorTable(a[0], Length(a));
 end;
 
@@ -3590,6 +4349,15 @@ begin
     IDM_PASTE: if IsForm(Cur) then DesignerPaste else Sci(hSci, SCI_PASTE);
     IDM_SELALL: if IsForm(Cur) then DesignerSelectAll else Sci(hSci, SCI_SELECTALL);
     IDM_AUTOC_SHOW: ShowAutoComplete(True);
+    IDM_FIND: ShowFindDialog(False);
+    IDM_REPLACE: ShowFindDialog(True);
+    IDM_FINDNEXT: FindNextCmd(True);
+    IDM_FINDPREV: FindNextCmd(False);
+    IDM_GOTOLINE: ShowGotoDialog;
+    IDM_BM_TOGGLE: ToggleBookmarkCmd;
+    IDM_BM_NEXT: NextBookmarkCmd(True);
+    IDM_BM_PREV: NextBookmarkCmd(False);
+    IDM_BM_CLEAR: ClearBookmarksCmd;
     IDM_AUTOC_TOGGLE: ToggleAutoComplete;
     IDM_CALLTIP_TOGGLE: ToggleParamHint;
     IDM_PACK: DoPack;
@@ -3948,6 +4716,7 @@ begin
   LoadSettings;
   AutoCompleteEnabled := Settings.GetInt('Editor', 'AutoComplete', 1) <> 0;
   ParamHintEnabled := Settings.GetInt('Editor', 'ParamHint', 1) <> 0;
+  LoadFindHistory;
   OutH := S(Settings.GetInt('Window', 'OutH', 170));
   LoadProfiles(AppDir + 'profiles');
   MakeFonts;
@@ -4021,6 +4790,10 @@ begin
 
   while GetMessageW(m, 0, 0, 0) do
   begin
+    { 모덜리스 찾기/줄 이동 대화상자의 Tab/Enter/Esc 처리 }
+    if ((hFindDlg <> 0) and IsDialogMessageW(hFindDlg, m)) or
+      ((hGotoDlg <> 0) and IsDialogMessageW(hGotoDlg, m)) then
+      Continue;
     if TranslateAcceleratorW(hMain, hAccel, m) = 0 then
     begin
       TranslateMessage(m);
