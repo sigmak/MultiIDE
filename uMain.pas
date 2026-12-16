@@ -3807,6 +3807,8 @@ var
   line: Integer;
 begin
   if not EditorReadyForFind(True) then Exit;
+  { 편집으로 밀린 마커 위치를 먼저 되읽어야 토글이 엉뚱한 줄을 건드리지 않는다 }
+  SyncBookmarksFromEditor;
   line := Integer(Sci(hSci, SCI_LINEFROMPOSITION,
     Sci(hSci, SCI_GETCURRENTPOS))) + 1;
   if BookmarkToggle(Docs[Cur].Bookmarks, line) then
