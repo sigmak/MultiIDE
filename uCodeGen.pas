@@ -503,6 +503,15 @@ begin
 end;
 
 { RichEdit20W 클래스는 riched20.dll 을 먼저 로드해야 한다 }
+function NeedFont(M: TFormModel): Boolean;
+var
+  i: Integer;
+begin
+  Result := False;
+  for i := 0 to M.Count - 1 do
+    if M.Comps[i].FontSize > 0 then Exit(True);
+end;
+
 function NeedRich(M: TFormModel): Boolean;
 begin
   Result := HasKind(M, ckRichText);
@@ -659,6 +668,16 @@ begin
     L(s, 'end;');
     L(s);
   end;
+  if NeedFont(M) then
+  begin
+    L(s, 'function MIDE_MakeFont(Pt: Integer): HFONT;');
+    L(s, 'begin');
+    L(s, '  Result := CreateFontW(-MulDiv(Pt, 96, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0,');
+    L(s, '    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,');
+    L(s, '    DEFAULT_PITCH or FF_DONTCARE, ''Segoe UI'');');
+    L(s, 'end;');
+    L(s);
+  end;
   L(s, 'procedure CreateControls(hParent: HWND);');
   L(s, 'var');
   L(s, '  fnt: HGDIOBJ;');
@@ -714,6 +733,18 @@ begin
       end;
     end;
     if id < 0 then L(s);
+    if c.FontSize > 0 then
+      L(s, '  SendMessageW(h' + c.Name + ', WM_SETFONT, WPARAM(MIDE_MakeFont(' + IntToStr(c.FontSize) + ')), 1);');
+    if not c.Enabled then
+    begin
+      L(s, '  EnableWindow(h' + c.Name + ', False);');
+      if c.Kind = ckNumeric then L(s, '  EnableWindow(h' + c.Name + 'UpDown, False);');
+    end;
+    if not c.Visible then
+    begin
+      L(s, '  ShowWindow(h' + c.Name + ', SW_HIDE);');
+      if c.Kind = ckNumeric then L(s, '  ShowWindow(h' + c.Name + 'UpDown, SW_HIDE);');
+    end;
   end;
   L(s, 'end;');
   L(s);
@@ -1013,6 +1044,22 @@ begin
     end;
     L(s, c.Name + '.place(x=' + IntToStr(c.Left) + ', y=' + IntToStr(c.Top) + ', width=' +
       IntToStr(c.Width) + ', height=' + IntToStr(c.Height) + ')');
+    if c.FontSize > 0 then
+    begin
+      L(s, 'try:');
+      L(s, '    ' + c.Name + '.config(font=(''Segoe UI'', ' + IntToStr(c.FontSize) + '))');
+      L(s, 'except Exception:');
+      L(s, '    pass');
+    end;
+    if not c.Enabled then
+    begin
+      L(s, 'try:');
+      L(s, '    ' + c.Name + '.config(state=''disabled'')');
+      L(s, 'except Exception:');
+      L(s, '    pass');
+    end;
+    if not c.Visible then
+      L(s, c.Name + '.place_forget()');
   end;
   L(s, '# ' + TOK_HE);
   Result := s;
@@ -1238,6 +1285,15 @@ begin
     L(s, 'end sub');
     L(s);
   end;
+  if NeedFont(M) then
+  begin
+    L(s, 'function MIDE_MakeFont(byval pt as long) as HFONT');
+    L(s, '    return CreateFontW(-(pt * 96 \ 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, _');
+    L(s, '        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH or FF_DONTCARE, _');
+    L(s, '        wstr("Segoe UI"))');
+    L(s, 'end function');
+    L(s);
+  end;
   L(s, 'sub CreateControls(byval hParent as HWND)');
   L(s, '    dim fnt as HGDIOBJ = GetStockObject(DEFAULT_GUI_FONT)');
   libs := LibList(M);
@@ -1284,6 +1340,18 @@ begin
           else
             L(s, '    MIDE_AddTab(h' + c.Name + ', ' + IntToStr(j) + ', ' + FbStr(cols[j]) + ')');
       end;
+    end;
+    if c.FontSize > 0 then
+      L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, cast(WPARAM, MIDE_MakeFont(' + IntToStr(c.FontSize) + ')), 1)');
+    if not c.Enabled then
+    begin
+      L(s, '    EnableWindow(h' + c.Name + ', FALSE)');
+      if c.Kind = ckNumeric then L(s, '    EnableWindow(h' + c.Name + 'UpDown, FALSE)');
+    end;
+    if not c.Visible then
+    begin
+      L(s, '    ShowWindow(h' + c.Name + ', SW_HIDE)');
+      if c.Kind = ckNumeric then L(s, '    ShowWindow(h' + c.Name + 'UpDown, SW_HIDE)');
     end;
   end;
   L(s, 'end sub');
@@ -1483,6 +1551,16 @@ begin
     L(s, '}');
     L(s);
   end;
+  if NeedFont(M) then
+  begin
+    L(s, 'static HFONT MIDE_MakeFont(int pt)');
+    L(s, '{');
+    L(s, '    return CreateFontW(-MulDiv(pt, 96, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0,');
+    L(s, '        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,');
+    L(s, '        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");');
+    L(s, '}');
+    L(s);
+  end;
   L(s, 'static void CreateControls(HWND hParent)');
   L(s, '{');
   L(s, '    HGDIOBJ fnt;');
@@ -1535,6 +1613,18 @@ begin
           else
             L(s, '    MIDE_AddTab(h' + c.Name + ', ' + IntToStr(j) + ', ' + CWide(cols[j]) + ');');
       end;
+    end;
+    if c.FontSize > 0 then
+      L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, (WPARAM)MIDE_MakeFont(' + IntToStr(c.FontSize) + '), 1);');
+    if not c.Enabled then
+    begin
+      L(s, '    EnableWindow(h' + c.Name + ', FALSE);');
+      if c.Kind = ckNumeric then L(s, '    EnableWindow(h' + c.Name + 'UpDown, FALSE);');
+    end;
+    if not c.Visible then
+    begin
+      L(s, '    ShowWindow(h' + c.Name + ', SW_HIDE);');
+      if c.Kind = ckNumeric then L(s, '    ShowWindow(h' + c.Name + 'UpDown, SW_HIDE);');
     end;
   end;
   L(s, '}');
@@ -1871,6 +1961,22 @@ begin
   L(s, '      type(c_ptr), value :: hwnd');
   L(s, '      integer(c_int) :: GetDlgCtrlID');
   L(s, '    end function GetDlgCtrlID');
+  L(s, '    function EnableWindow(hwnd, enable) bind(C, name=''EnableWindow'')');
+  L(s, '      import :: c_ptr, c_int');
+  L(s, '      !GCC$ ATTRIBUTES STDCALL :: EnableWindow');
+  L(s, '      type(c_ptr), value :: hwnd');
+  L(s, '      integer(c_int), value :: enable');
+  L(s, '      integer(c_int) :: EnableWindow');
+  L(s, '    end function EnableWindow');
+  L(s, '    function CreateFontA(h, w, esc, ori, weight, italic, underline, strikeout, &');
+  L(s, '        charset, outprec, clipprec, quality, pitch, face) bind(C, name=''CreateFontA'')');
+  L(s, '      import :: c_ptr, c_int');
+  L(s, '      !GCC$ ATTRIBUTES STDCALL :: CreateFontA');
+  L(s, '      integer(c_int), value :: h, w, esc, ori, weight, italic, underline, strikeout');
+  L(s, '      integer(c_int), value :: charset, outprec, clipprec, quality, pitch');
+  L(s, '      type(c_ptr), value :: face');
+  L(s, '      type(c_ptr) :: CreateFontA');
+  L(s, '    end function CreateFontA');
   L(s, '    subroutine InitCommonControls() bind(C, name=''InitCommonControls'')');
   L(s, '      !GCC$ ATTRIBUTES STDCALL :: InitCommonControls');
   L(s, '    end subroutine InitCommonControls');
@@ -1994,6 +2100,8 @@ begin
   for k := 0 to High(libs) do
     s := s + F90Arr('lib_' + IntToStr(k), libs[k]);
   if NeedRich(M) then s := s + F90Arr('lib_RICHEDIT', 'riched20.dll');
+  if NeedFont(M) then
+    s := s + F90Arr('font_face', 'Segoe UI');
   s := s + F90Arr('cls_FORM', M.Name + 'Class');
   s := s + F90Arr('cap_FORM', M.Caption);
   for i := 0 to M.Count - 1 do
@@ -2072,6 +2180,21 @@ begin
             L(s, '    call MIDE_AddTab(h' + c.Name + ', ' + IntToStr(j) + '_c_int, c_loc(tab_' +
               c.Name + '_' + IntToStr(j + 1) + '))');
       end;
+    end;
+    if c.FontSize > 0 then
+      L(s, '    r = SendMessageW(h' + c.Name + ', WM_SETFONT, transfer(CreateFontA(' +
+        IntToStr(-(c.FontSize * 96 div 72)) + '_c_int, 0_c_int, 0_c_int, 0_c_int, 400_c_int, 0_c_int, 0_c_int, &');
+    if c.FontSize > 0 then
+      L(s, '      0_c_int, 1_c_int, 0_c_int, 0_c_int, 0_c_int, 0_c_int, c_loc(font_face)), 0_c_intptr_t), 1_c_intptr_t)');
+    if not c.Enabled then
+    begin
+      L(s, '    r = EnableWindow(h' + c.Name + ', 0_c_int)');
+      if c.Kind = ckNumeric then L(s, '    r = EnableWindow(h' + c.Name + 'UpDown, 0_c_int)');
+    end;
+    if not c.Visible then
+    begin
+      L(s, '    r = ShowWindow(h' + c.Name + ', 0_c_int)');
+      if c.Kind = ckNumeric then L(s, '    r = ShowWindow(h' + c.Name + 'UpDown, 0_c_int)');
     end;
   end;
   L(s, '  end subroutine CreateControls');
@@ -2509,6 +2632,22 @@ begin
           PushAdd(n);
         end;
     end;
+    if c.FontSize > 0 then
+      L(s, '        try { ' + n + '.setFont(' + n + '.getFont().deriveFont(' + IntToStr(c.FontSize) +
+        '.0f)); } catch (Exception ex) { }');
+    if not c.Enabled then
+    begin
+      L(s, '        ' + n + '.setEnabled(false);');
+      if c.Kind in [ckMemo, ckListBox, ckTreeView, ckListView, ckRichText] then
+        L(s, '        ' + n + '_sp.setEnabled(false);');
+    end;
+    if not c.Visible then
+    begin
+      if c.Kind in [ckMemo, ckListBox, ckTreeView, ckListView, ckRichText] then
+        L(s, '        ' + n + '_sp.setVisible(false);')
+      else
+        L(s, '        ' + n + '.setVisible(false);');
+    end;
   end;
   L(s);
   { Swing 은 먼저 add 한 것이 위에 그려지므로, 모델의 뒤(위) 항목부터 거꾸로 add 한다 }
@@ -2871,6 +3010,13 @@ begin
       ckMonthCalendar:
         St(n + '.MaxSelectionCount = 1');
     end;
+    if c.FontSize > 0 then
+    begin
+      if VB then St(n + '.Font = New Font(Me.Font.FontFamily, ' + IntToStr(c.FontSize) + '.0F)')
+      else St(n + '.Font = new Font(Font.FontFamily, ' + IntToStr(c.FontSize) + '.0F)');
+    end;
+    if not c.Enabled then St(n + '.Enabled = ' + BoolS(False));
+    if not c.Visible then St(n + '.Visible = ' + BoolS(False));
     if (c.Handler <> '') and KindHasEvent(c.Kind) then
     begin
       if VB then St('AddHandler ' + n + '.' + NetEvent(c.Kind) + ', AddressOf ' + c.Handler)

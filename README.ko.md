@@ -2,7 +2,7 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-> **상태: 개발 재개 — 14단계, 버전 0.14.0**
+> **상태: 개발 재개 — 15단계, 버전 0.15.0**
 > 5단계까지 중단됐던 프로젝트를 다시 이어서 개발 중입니다. 완성된 제품은 아닙니다.
 > 알려진 한계는 [11. 현재 한계](#11-현재-한계-다음-단계)를 먼저 확인하세요.
 
@@ -113,7 +113,7 @@ build.bat debug    (디버그)
 |---|---|
 | 컴포넌트 추가 | 툴박스에서 종류 선택 → 폼 위를 클릭 |
 | 이동 / 크기 조절 | 드래그 / 8개 핸들 드래그 (8px 격자에 맞춤). 폼 크기는 폼 빈 곳을 선택한 뒤 오른쪽/아래 핸들 |
-| 속성 편집 | 오른쪽 목록에서 항목 클릭 → 입력 → Enter(적용) / Esc(취소) |
+| 속성 편집 | 오른쪽 목록에서 항목 클릭 → 입력 → Enter(적용) / Esc(취소). Boolean 속성은 True/False 드롭다운(더블클릭하면 토글) |
 | 미세 이동 | 방향키(1px), Shift+방향키(8px) |
 | **다중 선택** | Shift/Ctrl+클릭으로 추가·해제, 빈 곳에서 **드래그해 영역 선택**, Ctrl+A 모두 선택. 선택한 것들은 함께 이동/삭제/방향키 이동 |
 | **복사 / 잘라내기 / 붙여넣기 / 복제** | Ctrl+C / X / V / D (다른 폼으로도 붙여넣기 가능. 붙여넣기 때 이름은 자동으로 새로 정해지고 이벤트 연결은 비워짐) |
@@ -122,6 +122,22 @@ build.bat debug    (디버그)
 | 실행 취소 / 다시 실행 | Ctrl+Z / Ctrl+Y |
 | **이벤트 핸들러 만들기** | 컴포넌트를 **더블클릭** → 핸들러 골격을 소스에 추가하고 그 위치로 이동 |
 | 폼 ↔ 소스 전환 | **F12** |
+
+### 속성 검사기와 이벤트 탭
+
+속성은 카테고리 헤더(**Design / Layout / Appearance / Behavior / Data**, Custom 컴포넌트는 **Custom** 추가)로 묶여 표시됩니다. 행을 선택하면 목록 아래 설명 영역에 그 속성의 설명이 나옵니다. 읽기 전용 정보 행으로 컴포넌트 **Type**, **Tab order**(겹침 순서 인덱스), **Parent**(소속 틀)를 보여주고, 폼을 선택하면 컴포넌트 수·핸들러 수·백엔드를 보여줍니다. 숫자 속성은 범위를 검증합니다(예: FontSize는 0 = 기본, 그 외 6–72).
+
+새 속성은 기본값과 다를 때만 `.mfm`에 저장되므로 기존 파일과 호환됩니다.
+
+| 속성 | 기본값 | 생성 코드 적용 |
+|---|---|---|
+| `Enabled` | True | Win32 `EnableWindow`, Python `config(state='disabled')`, Java `setEnabled(false)`, .NET `Enabled = false` |
+| `Visible` | True | Win32 `ShowWindow(SW_HIDE)`, Python `place_forget()`, Java `setVisible(false)`, .NET `Visible = false`. 디자인 화면에서는 점선과 "숨김" 표시로 보입니다 |
+| `FontSize` | 0 (기본) | Segoe UI pt 크기: Win32 `CreateFont` + `WM_SETFONT`, Python `config(font=...)`, Java `deriveFont`, .NET `Font` |
+
+한계: Python에서는 `state`/`font` 옵션이 없는 위젯(틀, 일부 ttk 위젯)은 Enabled/FontSize를 조용히 무시합니다. Java에서는 FontSize가 GroupBox 제목 테두리의 글꼴까지는 바꾸지 못합니다. Win32 계열 NumericUpDown은 버디 Edit와 업다운 양쪽에 Enabled/Visible을 적용하고, Java 스크롤페인 컨트롤은 스크롤페인에도 적용합니다.
+
+**이벤트** 탭은 이벤트 이름, 핸들러 이름(편집 가능), 연결 상태(연결됨/미연결), 안내를 보여줍니다. Handler 행을 더블클릭하면 컴포넌트 더블클릭과 마찬가지로 핸들러를 만들거나 소스로 이동합니다. 이벤트가 없는 컴포넌트는 그 사유를 표시하고, 폼 자체 이벤트는 코드 생성에 없어 정보 행으로만 표시합니다.
 
 각 컴포넌트의 이벤트는 하나입니다(Button/CheckBox/Radio/Label/ListBox/PictureBox/LinkLabel = `OnClick`, Edit/Memo/ComboBox/TrackBar/TreeView/ListView/TabControl/NumericUpDown/RichText/DataGridView/MaskedTextBox/CheckedListBox/MonthCalendar = `OnChange`). GroupBox, Panel, ProgressBar, DateTimePicker, Custom은 이벤트가 없습니다.
 

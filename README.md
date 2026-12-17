@@ -2,7 +2,7 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-> **Status: development resumed — stage 14, version 0.14.0**
+> **Status: development resumed — stage 15, version 0.15.0**
 > This project was paused at stage 5 and is now being developed again. It is not a finished product.
 > Please check the known limitations in [11. Current limitations](#11-current-limitations-next-steps) first.
 
@@ -114,7 +114,7 @@ The layout is the **toolbox** on the left, the **design surface** in the middle,
 |---|---|
 | Add component | Select a kind in the toolbox → click on the form |
 | Move / resize | Drag / drag the 8 handles (snaps to an 8px grid). Resize the form by selecting empty form area and dragging the right/bottom handles |
-| Edit property | Click an item in the right-hand list → type → Enter (apply) / Esc (cancel) |
+| Edit property | Click an item in the right-hand list → type → Enter (apply) / Esc (cancel). Boolean properties use a True/False dropdown (double-click toggles) |
 | Nudge | Arrow keys (1px), Shift+arrow keys (8px) |
 | **Multi-select** | Shift/Ctrl+click to add/remove, **drag on empty area to rubber-band select**, Ctrl+A to select all. Selected components move/delete/nudge together |
 | **Copy / cut / paste / duplicate** | Ctrl+C / X / V / D (pasting into another form works too; pasted components get fresh names automatically and their event wiring is cleared) |
@@ -123,6 +123,22 @@ The layout is the **toolbox** on the left, the **design surface** in the middle,
 | Undo / redo | Ctrl+Z / Ctrl+Y |
 | **Create event handler** | **Double-click** a component → a handler skeleton is added to the source and the editor jumps to it |
 | Form ↔ source | **F12** |
+
+### Property inspector and Events tab
+
+Properties are grouped under category headers (**Design / Layout / Appearance / Behavior / Data**, plus **Custom** for Custom components). Selecting a row shows its description in the area below the list. Read-only information rows show the component **Type**, **Tab order** (z-order index) and **Parent** frame; selecting the form shows the component and handler counts and the backend. Numeric properties validate their range (for example FontSize is 0 = default, or 6–72).
+
+New properties, saved in the `.mfm` only when they differ from the default (so existing files stay compatible):
+
+| Property | Default | Applied in generated code |
+|---|---|---|
+| `Enabled` | True | Win32 `EnableWindow`, Python `config(state='disabled')`, Java `setEnabled(false)`, .NET `Enabled = false` |
+| `Visible` | True | Win32 `ShowWindow(SW_HIDE)`, Python `place_forget()`, Java `setVisible(false)`, .NET `Visible = false`. Shown dotted with a "숨김" (hidden) mark on the design surface |
+| `FontSize` | 0 (default) | Point size in Segoe UI: Win32 `CreateFont` + `WM_SETFONT`, Python `config(font=...)`, Java `deriveFont`, .NET `Font` |
+
+Limitations: in Python, widgets without a `state`/`font` option (frames, some ttk widgets) silently ignore Enabled/FontSize. In Java, FontSize does not change a GroupBox titled border's font. NumericUpDown in the Win32 family applies Enabled/Visible to both the buddy Edit and the up-down; Java scroll-pane controls apply Visible/Enabled to the scroll pane as well.
+
+The **Events** tab shows the event name, the handler name (editable), the connection status (연결됨/미연결), and a hint. Double-clicking the Handler row creates the handler or jumps to it in the source, just like double-clicking the component. Components without an event say so, and the form itself has no events in code generation (shown as information only).
 
 Each component has one event (Button/CheckBox/Radio/Label/ListBox/PictureBox/LinkLabel = `OnClick`, Edit/Memo/ComboBox/TrackBar/TreeView/ListView/TabControl/NumericUpDown/RichText/DataGridView/MaskedTextBox/CheckedListBox/MonthCalendar = `OnChange`). GroupBox, Panel, ProgressBar, DateTimePicker, and Custom have no event.
 

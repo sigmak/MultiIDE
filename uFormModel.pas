@@ -21,6 +21,8 @@ type
     Name, Caption, Handler: UnicodeString;
     Left, Top, Width, Height: Integer;
     Checked: Boolean;
+    Enabled, Visible: Boolean;            { 기본 True. False 일 때만 .mfm 에 저장 }
+    FontSize: Integer;                    { 0 = 기본 글꼴, 그 외 pt 크기 }
     Value, MaxV: Integer;                 { ProgressBar / TrackBar / NumericUpDown }
     WinClass, LibPath, StyleHex: UnicodeString;   { Custom: 윈도우 클래스(.NET 은 형식 이름), DLL/어셈블리, 스타일(16진수) }
   end;
@@ -230,6 +232,9 @@ begin
   c.Width := KindDefW[Kind];
   c.Height := KindDefH[Kind];
   c.Checked := False;
+  c.Enabled := True;
+  c.Visible := True;
+  c.FontSize := 0;
   c.Value := 0;
   c.MaxV := 100;
   c.WinClass := '';
@@ -432,6 +437,9 @@ begin
         ini.SetInt(s, 'Width', Comps[i].Width);
         ini.SetInt(s, 'Height', Comps[i].Height);
         ini.SetInt(s, 'Checked', Ord(Comps[i].Checked));
+        if not Comps[i].Enabled then ini.SetInt(s, 'Enabled', 0);
+        if not Comps[i].Visible then ini.SetInt(s, 'Visible', 0);
+        if Comps[i].FontSize > 0 then ini.SetInt(s, 'FontSize', Comps[i].FontSize);
         ini.SetInt(s, 'Value', Comps[i].Value);
         ini.SetInt(s, 'Max', Comps[i].MaxV);
         ini.SetValue(s, 'Class', Comps[i].WinClass);
@@ -486,6 +494,10 @@ begin
       c.Width := ini.GetInt(secs[i], 'Width', KindDefW[c.Kind]);
       c.Height := ini.GetInt(secs[i], 'Height', KindDefH[c.Kind]);
       c.Checked := ini.GetInt(secs[i], 'Checked', 0) <> 0;
+      c.Enabled := ini.GetInt(secs[i], 'Enabled', 1) <> 0;
+      c.Visible := ini.GetInt(secs[i], 'Visible', 1) <> 0;
+      c.FontSize := ini.GetInt(secs[i], 'FontSize', 0);
+      if (c.FontSize < 0) or (c.FontSize > 72) then c.FontSize := 0;
       c.Value := ini.GetInt(secs[i], 'Value', 0);
       c.MaxV := ini.GetInt(secs[i], 'Max', 100);
       c.WinClass := ini.Get(secs[i], 'Class', '');
@@ -543,6 +555,9 @@ begin
       ini.SetInt(s, 'Width', Comps[i].Width);
       ini.SetInt(s, 'Height', Comps[i].Height);
       ini.SetInt(s, 'Checked', Ord(Comps[i].Checked));
+      if not Comps[i].Enabled then ini.SetInt(s, 'Enabled', 0);
+      if not Comps[i].Visible then ini.SetInt(s, 'Visible', 0);
+      if Comps[i].FontSize > 0 then ini.SetInt(s, 'FontSize', Comps[i].FontSize);
       ini.SetValue(s, 'Handler', Comps[i].Handler);
       if KindHasValue(Comps[i].Kind) then
       begin
@@ -604,6 +619,10 @@ begin
       c.Width := ini.GetInt(secs[i], 'Width', KindDefW[c.Kind]);
       c.Height := ini.GetInt(secs[i], 'Height', KindDefH[c.Kind]);
       c.Checked := ini.GetInt(secs[i], 'Checked', 0) <> 0;
+      c.Enabled := ini.GetInt(secs[i], 'Enabled', 1) <> 0;
+      c.Visible := ini.GetInt(secs[i], 'Visible', 1) <> 0;
+      c.FontSize := ini.GetInt(secs[i], 'FontSize', 0);
+      if (c.FontSize < 0) or (c.FontSize > 72) then c.FontSize := 0;
       c.Value := ini.GetInt(secs[i], 'Value', 0);
       c.MaxV := ini.GetInt(secs[i], 'Max', 100);
       c.WinClass := ini.Get(secs[i], 'Class', '');
