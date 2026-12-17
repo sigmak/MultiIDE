@@ -60,7 +60,7 @@ function AllExtsFilter: UnicodeString;
 implementation
 
 uses
-  Windows, SysUtils, uIni, uUtil;
+  Windows, SysUtils, uIni, uUtil, uProject;
 
 procedure ParseStyles(const S: UnicodeString; Kind: Integer; var P: TProfile);
 var
@@ -278,6 +278,8 @@ end;
 
 function OutExePath(const FilePath: UnicodeString): UnicodeString;
 begin
+  Result := ProjectOutPath(FilePath);
+  if Result <> '' then Exit;   { 프로젝트: bin\<플랫폼>\<구성> }
   Result := DirOf(FilePath) + '\' + BaseOf(FilePath) + '.exe';
 end;
 

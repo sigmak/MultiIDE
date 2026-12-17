@@ -1447,6 +1447,7 @@ begin
     Exit;
   end;
   if not ResolveTarget(path, p) then Exit;
+  if DebugMode then BuildConfig := 'Debug' else BuildConfig := 'Release';
   if (p < 0) or (p > High(Profiles)) then
   begin
     Msg('컴파일러 프로필이 없습니다. profiles 폴더를 확인하세요.');

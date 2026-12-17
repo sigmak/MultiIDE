@@ -14,6 +14,10 @@ function ProjectBuildFile(const FilePath: UnicodeString): UnicodeString;
 function AddSources(const Cmd, MainFile: UnicodeString; Prof: Integer): UnicodeString;
 function AddFileFilter(Prof: Integer; out DefExt: UnicodeString): UnicodeString;
 function NewFileText(const Path: UnicodeString): RawByteString;
+function ProjectOutPath(const FilePath: UnicodeString): UnicodeString;
+
+var
+  BuildConfig: UnicodeString = 'Release';   { 또는 'Debug' }
 
 implementation
 
@@ -82,7 +86,7 @@ begin
   end;
 
   ok := ok and WriteFileBytes(dir + '\.gitignore',
-    UTF8Encode(UnicodeString(StringReplace(ign, ' ', #13#10, [rfReplaceAll])) + #13#10));
+    UTF8Encode(UnicodeString(StringReplace(ign, ' ', #13#10, [rfReplaceAll])) + #13#10 + 'bin/' + #13#10 + 'obj/' + #13#10));
 
   if ok and not Gui then   { GUI 의 .mfm 과 소스는 폼 저장 기능이 만든다 }
   begin
@@ -170,9 +174,52 @@ begin
   if FileExists(main) then Result := main;
 end;
 
+function IsNative(const e: UnicodeString): Boolean;
+begin
+  Result := (e = 'fpc.exe') or (e = 'fbc.exe') or (e = 'bcc32.exe') or (e = 'g95.exe') or
+    (e = 'gfortran.exe') or (e = 'cobc.exe') or (e = 'csc.exe') or (e = 'vbc.exe');
+end;
+
+{ C#/VB 는 .mproj 의 Platform(기본 x64), 나머지는 설치된 컴파일러 경로로 판단 }
+function PlatformOf(const FilePath: UnicodeString; Prof: Integer): UnicodeString;
+var
+  e, p: UnicodeString;
+  sr: TUnicodeSearchRec;
+begin
+  e := LowerCase(Profiles[Prof].ExeName);
+  if (e = 'csc.exe') or (e = 'vbc.exe') then
+  begin
+    Result := 'x64';
+    if FindFirst(ExtractFilePath(FilePath) + '*.mproj', faAnyFile, sr) = 0 then
+    begin
+      if SameText(ReadProject(ExtractFilePath(FilePath) + sr.Name, 'Platform'), 'x86') then
+        Result := 'x86';
+      FindClose(sr);
+    end;
+    Exit;
+  end;
+  p := LowerCase(Profiles[Prof].ExePath);
+  if (e <> 'bcc32.exe') and ((Pos('x86_64', p) > 0) or (Pos('x64', p) > 0) or
+     (Pos('win64', p) > 0) or (Pos('mingw64', p) > 0) or (Pos('ucrt64', p) > 0)) then
+    Result := 'x64'
+  else
+    Result := 'x86';
+end;
+
+function ProjectOutPath(const FilePath: UnicodeString): UnicodeString;
+var
+  p: Integer;
+begin
+  Result := '';
+  p := ProjectProfile(FilePath);
+  if (p < 0) or not IsNative(LowerCase(Profiles[p].ExeName)) then Exit;
+  Result := ExtractFilePath(FilePath) + 'bin\' + PlatformOf(FilePath, p) + '\' + BuildConfig +
+    '\' + ChangeFileExt(ExtractFileName(FilePath), '.exe');
+end;
+
 function AddSources(const Cmd, MainFile: UnicodeString; Prof: Integer): UnicodeString;
 var
-  e, list, dir, x: UnicodeString;
+  e, list, dir, x, outp, obj, opt: UnicodeString;
   sr: TUnicodeSearchRec;
   use: Boolean;
 begin
@@ -194,7 +241,22 @@ begin
       list := list + ' "' + dir + sr.Name + '"';
   until FindNext(sr) <> 0;
   FindClose(sr);
-  Result := UnicodeStringReplace(Cmd, '"' + MainFile + '"', '"' + MainFile + '"' + list, []);
+  opt := '';
+  outp := ProjectOutPath(MainFile);
+  if outp <> '' then
+  begin
+    obj := dir + 'obj\' + PlatformOf(MainFile, Prof) + '\' + BuildConfig;
+    ForceDirectories(ExtractFileDir(outp));
+    ForceDirectories(obj);
+    if e = 'fpc.exe' then opt := '-FE"' + ExtractFileDir(outp) + '" -FU"' + obj + '" '
+    else if e = 'bcc32.exe' then opt := '-e"' + outp + '" -n"' + obj + '" '
+    else if e = 'fbc.exe' then opt := '-x "' + outp + '" '
+    else if e = 'gfortran.exe' then opt := '-J"' + obj + '" '
+    else if e = 'g95.exe' then opt := '-fmod="' + obj + '" '
+    else if (e = 'csc.exe') or (e = 'vbc.exe') then
+      opt := '/platform:' + PlatformOf(MainFile, Prof) + ' ';
+  end;
+  Result := UnicodeStringReplace(Cmd, '"' + MainFile + '"', opt + '"' + MainFile + '"' + list, []);
 end;
 
 function AddFileFilter(Prof: Integer; out DefExt: UnicodeString): UnicodeString;
