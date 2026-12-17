@@ -40,6 +40,6 @@ Desktop.ini
 .vscode/
 .idea/
 
-# NOTE: app.res and templates/appstyles.res are tracked on purpose.
+# NOTE: app.res, templates/app.res and templates/appstyles.res are tracked on purpose.
 # They are prebuilt from the neighbouring .rc/.manifest files so that
 # build.bat works without a resource compiler. Do not ignore *.res.

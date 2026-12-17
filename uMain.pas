@@ -714,8 +714,20 @@ begin
   cp := CodePathFor(Idx);
   if cp = '' then Exit;
   Docs[Idx].CodePath := cp;
+  { 앱 아이콘/리소스 파일을 소스 옆으로 복사한다 (templates\app.ico 가 원본) }
   if f.Backend = GEN_FPC then
-    CopyFileW(PWideChar(AppDir + 'templates\appstyles.res'), PWideChar(DirOf(cp) + '\appstyles.res'), True);
+    CopyFileW(PWideChar(AppDir + 'templates\appstyles.res'), PWideChar(DirOf(cp) + '\appstyles.res'), True)
+  else if f.Backend = GEN_FB then
+  begin
+    CopyFileW(PWideChar(AppDir + 'templates\app.rc'), PWideChar(DirOf(cp) + '\app.rc'), True);
+    CopyFileW(PWideChar(AppDir + 'templates\app.ico'), PWideChar(DirOf(cp) + '\app.ico'), True);
+  end
+  else if (f.Backend = GEN_C) or (f.Backend = GEN_F90) then
+    CopyFileW(PWideChar(AppDir + 'templates\app.res'), PWideChar(DirOf(cp) + '\app.res'), True)
+  else if f.Backend = GEN_JAVA then
+    CopyFileW(PWideChar(AppDir + 'templates\app.png'), PWideChar(DirOf(cp) + '\app.png'), True)
+  else if f.Backend = GEN_PY then
+    CopyFileW(PWideChar(AppDir + 'templates\app.ico'), PWideChar(DirOf(cp) + '\app.ico'), True);
   prev := Cur;
   ci := FindDoc(cp);
   if ci >= 0 then
@@ -1474,7 +1486,7 @@ begin
   ReadDirectives(path, hasFl, fl, gui, autoFl);
   if not hasFl then fl := Profiles[p].Flags;
   if autoFl <> '' then fl := Trim(fl + ' ' + autoFl);
-  cmd := AddSources(ExpandCmd(tpl, Profiles[p], path, fl), path, p);
+  cmd := StripMissingIconArgs(AddSources(ExpandCmd(tpl, Profiles[p], path, fl), path, p));
   ClearOut;
   AddOut('> ' + cmd, 0);
   if ReErr = nil then ReErr := TRegExpr.Create;
@@ -1530,7 +1542,7 @@ begin
   PendingRun := False;
   PackMode := True;
   PackOutPath := ExpandCmd(Profiles[p].PackOut, Profiles[p], path);
-  cmd := ExpandCmd(tpl, Profiles[p], path, fl);
+  cmd := StripMissingIconArgs(ExpandCmd(tpl, Profiles[p], path, fl));
   ClearOut;
   AddOut('> ' + cmd, 0);
   if ReErr = nil then ReErr := TRegExpr.Create;
@@ -4925,6 +4937,7 @@ var
 begin
   GetModuleFileNameW(0, @modBuf[0], Length(modBuf));
   AppDir := DirOf(UnicodeString(PWideChar(@modBuf[0]))) + '\';
+  ProfileAppDir := DirOf(AppDir);
   SettingsPath := AppDir + 'ide.ini';
   OrigPath := GetEnvW('PATH');
   dc := GetDC(0);

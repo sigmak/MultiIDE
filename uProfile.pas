@@ -45,6 +45,7 @@ type
 
 var
   Profiles: array of TProfile;
+  ProfileAppDir: UnicodeString;         { MultiIDE.exe 폴더 (끝 \ 없음, {appdir} 치환용) }
 
 procedure LoadProfiles(const Dir: UnicodeString);
 function ProfileForExt(const Ext: UnicodeString): Integer;
@@ -52,6 +53,8 @@ function ResolveExe(var P: TProfile; const Saved: UnicodeString): Boolean;
 function ResolveDebugExe(var P: TProfile): Boolean;
 function ExpandCmd(const Tpl: UnicodeString; const P: TProfile;
   const FilePath: UnicodeString; const AFlags: UnicodeString = ''): UnicodeString;
+{ 아이콘 파일이 없을 때 빌드가 깨지지 않게 아이콘 관련 인자를 명령에서 제거한다 }
+function StripMissingIconArgs(const Cmd: UnicodeString): UnicodeString;
 procedure ReadDirectives(const Path: UnicodeString; out HasFlags: Boolean;
   out Flags: UnicodeString; out Gui: Boolean; out AutoFlags: UnicodeString);
 function OutExePath(const FilePath: UnicodeString): UnicodeString;
@@ -283,7 +286,7 @@ begin
   Result := DirOf(FilePath) + '\' + BaseOf(FilePath) + '.exe';
 end;
 
-// 자리표시자 치환: exe, exedir, exeroot, file, dir, name, out (중괄호로 감쌈)
+// 자리표시자 치환: exe, exedir, exeroot, appdir, file, dir, name, out (중괄호로 감쌈)
 function ExpandCmd(const Tpl: UnicodeString; const P: TProfile;
   const FilePath: UnicodeString; const AFlags: UnicodeString): UnicodeString;
 var
@@ -293,6 +296,7 @@ begin
   exeroot := DirOf(exedir);
   Result := Tpl;
   Result := UnicodeStringReplace(Result, '{flags}', AFlags, [rfReplaceAll, rfIgnoreCase]);
+  Result := UnicodeStringReplace(Result, '{appdir}', ProfileAppDir, [rfReplaceAll, rfIgnoreCase]);
   Result := UnicodeStringReplace(Result, '{exeroot}', exeroot, [rfReplaceAll, rfIgnoreCase]);
   Result := UnicodeStringReplace(Result, '{exedir}', exedir, [rfReplaceAll, rfIgnoreCase]);
   Result := UnicodeStringReplace(Result, '{exe}', P.ExePath, [rfReplaceAll, rfIgnoreCase]);
@@ -300,6 +304,105 @@ begin
   Result := UnicodeStringReplace(Result, '{dir}', DirOf(FilePath), [rfReplaceAll, rfIgnoreCase]);
   Result := UnicodeStringReplace(Result, '{name}', BaseOf(FilePath), [rfReplaceAll, rfIgnoreCase]);
   Result := UnicodeStringReplace(Result, '{out}', OutExePath(FilePath), [rfReplaceAll, rfIgnoreCase]);
+end;
+
+{ 아이콘/리소스 파일이 없을 때 빌드가 깨지지 않게 관련 인자를 제거한다.
+  대상: /win32icon:경로, --icon 경로, --add-data "경로;대상",
+        따옴표로 감싼 .rc/.res 인자. 파일이 있으면 그대로 둔다. }
+function StripMissingIconArgs(const Cmd: UnicodeString): UnicodeString;
+var
+  low, val, chk: UnicodeString;
+  i, p, q, tstart, vstart, vend: Integer;
+
+  { p 위치부터 값(따옴표 또는 공백 전까지)을 읽어 val/vend 를 채운다 }
+  procedure ReadValue(FromPos: Integer);
+  begin
+    vstart := FromPos;
+    while (vstart <= Length(Result)) and (Result[vstart] = ' ') do Inc(vstart);
+    if (vstart <= Length(Result)) and (Result[vstart] = '"') then
+    begin
+      vend := vstart + 1;
+      while (vend <= Length(Result)) and (Result[vend] <> '"') do Inc(vend);
+      val := Copy(Result, vstart + 1, vend - vstart - 1);
+      if vend <= Length(Result) then Inc(vend);   { 닫는 따옴표 다음 위치 }
+    end
+    else
+    begin
+      vend := vstart;
+      while (vend <= Length(Result)) and (Result[vend] <> ' ') do Inc(vend);
+      val := Copy(Result, vstart, vend - vstart);
+    end;
+  end;
+
+  { tstart..vend-1 구간을 앞 공백 하나와 함께 지운다 }
+  procedure DropToken;
+  var
+    a: Integer;
+  begin
+    a := tstart;
+    if (a > 1) and (Result[a - 1] = ' ') then Dec(a);
+    Delete(Result, a, vend - a);
+    low := LowerCase(Result);
+  end;
+
+begin
+  Result := Cmd;
+  low := LowerCase(Result);
+  { 키워드 인자: /win32icon: / --icon / --add-data }
+  i := 1;
+  while i <= Length(low) do
+  begin
+    p := 0;
+    q := Pos('/win32icon:', Copy(low, i, MaxInt));
+    if q > 0 then p := i + q - 1;
+    q := Pos('--add-data', Copy(low, i, MaxInt));
+    if (q > 0) and ((p = 0) or (i + q - 1 < p)) then p := i + q - 1;
+    q := Pos('--icon', Copy(low, i, MaxInt));
+    if (q > 0) and ((p = 0) or (i + q - 1 < p)) then p := i + q - 1;
+    if p = 0 then Break;
+    tstart := p;
+    if Copy(low, p, 11) = '/win32icon:' then
+      ReadValue(p + 11)
+    else if Copy(low, p, 10) = '--add-data' then
+    begin
+      q := p + 10;
+      if (q <= Length(Result)) and (Result[q] = '=') then Inc(q);
+      ReadValue(q);
+    end
+    else
+    begin
+      q := p + 6;
+      if (q <= Length(Result)) and (Result[q] = '=') then Inc(q);
+      ReadValue(q);
+    end;
+    chk := val;
+    q := Pos(';', chk);
+    if q > 0 then chk := Copy(chk, 1, q - 1);   { --add-data 의 경로 부분만 }
+    if (chk <> '') and FileExists(chk) then
+      i := vend
+    else
+    begin
+      DropToken;
+      i := tstart;
+      if i > Length(low) then Break;
+    end;
+  end;
+  { 따옴표로 감싼 .rc/.res 인자 }
+  i := 1;
+  while i <= Length(Result) do
+  begin
+    p := Pos('"', Copy(Result, i, MaxInt));
+    if p = 0 then Break;
+    tstart := i + p - 1;
+    ReadValue(tstart);
+    low := LowerCase(val);
+    if (((Length(low) >= 3) and (Copy(low, Length(low) - 2, 3) = '.rc')) or
+        ((Length(low) >= 4) and (Copy(low, Length(low) - 3, 4) = '.res'))) and
+       not FileExists(val) then
+      DropToken
+    else
+      i := vend;
+  end;
 end;
 
 { 소스 앞부분의 지시문 읽기:  MIDE:FLAGS=<빌드 옵션>   MIDE:AUTOFLAGS=<디자이너가 정하는 추가 옵션>

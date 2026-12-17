@@ -773,6 +773,7 @@ begin
   L(s, '  FillChar(wc, SizeOf(wc), 0);');
   L(s, '  wc.lpfnWndProc := @FormWndProc;');
   L(s, '  wc.hInstance := HInstance;');
+  L(s, '  wc.hIcon := LoadIcon(HInstance, MAKEINTRESOURCE(1));');
   L(s, '  wc.hCursor := LoadCursor(0, IDC_ARROW);');
   L(s, '  wc.hbrBackground := HBRUSH(COLOR_BTNFACE + 1);');
   L(s, '  wc.lpszClassName := ''' + M.Name + 'Class'';');
@@ -857,6 +858,11 @@ begin
   L(s, 'root = tk.Tk()');
   L(s, 'root.title(' + PyStr(M.Caption) + ')');
   L(s, 'root.geometry(''' + IntToStr(M.Width) + 'x' + IntToStr(M.Height) + ''')');
+  L(s, 'try:');
+  L(s, '    import os');
+  L(s, '    root.iconbitmap(os.path.join(os.path.dirname(os.path.abspath(__file__)), ''app.ico''))');
+  L(s, 'except Exception:');
+  L(s, '    pass');
   L(s);
   for i := 0 to M.Count - 1 do
   begin
@@ -1322,6 +1328,7 @@ begin
   if NeedCC(M) then L(s, '    InitCommonControls()');
   L(s, '    wc.lpfnWndProc = @FormWndProc');
   L(s, '    wc.hInstance = GetModuleHandle(NULL)');
+  L(s, '    wc.hIcon = LoadIcon(GetModuleHandle(NULL), cast(LPCTSTR, 1))');
   L(s, '    wc.hCursor = LoadCursor(NULL, IDC_ARROW)');
   L(s, '    wc.hbrBackground = cast(HBRUSH, COLOR_BTNFACE + 1)');
   L(s, '    wc.lpszClassName = @MIDE_ClassName');
@@ -1577,6 +1584,7 @@ begin
   L(s, '    ZeroMemory(&wc, sizeof(wc));');
   L(s, '    wc.lpfnWndProc = FormWndProc;');
   L(s, '    wc.hInstance = hInst;');
+  L(s, '    wc.hIcon = LoadIcon(hInst, MAKEINTRESOURCE(1));');
   L(s, '    wc.hCursor = LoadCursor(NULL, IDC_ARROW);');
   L(s, '    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);');
   L(s, '    wc.lpszClassName = L"' + M.Name + 'Class";');
@@ -1792,6 +1800,12 @@ begin
   L(s, '      type(c_ptr), value :: hwnd');
   L(s, '      integer(c_int) :: UpdateWindow');
   L(s, '    end function UpdateWindow');
+  L(s, '    function LoadIconW(inst, name) bind(C, name=''LoadIconW'')');
+  L(s, '      import :: c_ptr');
+  L(s, '      !GCC$ ATTRIBUTES STDCALL :: LoadIconW');
+  L(s, '      type(c_ptr), value :: inst, name');
+  L(s, '      type(c_ptr) :: LoadIconW');
+  L(s, '    end function LoadIconW');
   L(s, '    function LoadCursorW(inst, name) bind(C, name=''LoadCursorW'')');
   L(s, '      import :: c_ptr');
   L(s, '      !GCC$ ATTRIBUTES STDCALL :: LoadCursorW');
@@ -2121,7 +2135,7 @@ begin
   L(s, '    wc%cbClsExtra = 0');
   L(s, '    wc%cbWndExtra = 0');
   L(s, '    wc%hInstance = hi');
-  L(s, '    wc%hIcon = c_null_ptr');
+  L(s, '    wc%hIcon = LoadIconW(hi, transfer(int(1, c_intptr_t), c_null_ptr))');
   L(s, '    wc%hCursor = LoadCursorW(c_null_ptr, transfer(int(IDC_ARROW, c_intptr_t), c_null_ptr))');
   L(s, '    wc%hbrBackground = transfer(int(COLOR_BTNFACE + 1, c_intptr_t), c_null_ptr)');
   L(s, '    wc%lpszMenuName = c_null_ptr');
@@ -2286,6 +2300,11 @@ begin
   L(s, '    public ' + M.Name + '() {');
   L(s, '        super(' + JStr(M.Caption) + ');');
   L(s, '        setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);');
+  L(s, '        try {');
+  L(s, '            java.net.URL iconUrl = getClass().getResource("/app.png");');
+  L(s, '            ImageIcon appIcon = (iconUrl != null) ? new ImageIcon(iconUrl) : new ImageIcon("app.png");');
+  L(s, '            if (appIcon.getIconWidth() > 0) setIconImage(appIcon.getImage());');
+  L(s, '        } catch (Exception ex) { }');
   L(s, '        setLayout(null);');
   L(s, '        getContentPane().setPreferredSize(new Dimension(' + IntToStr(M.Width) + ', ' + IntToStr(M.Height) + '));');
   for i := 0 to M.Count - 1 do
@@ -2736,6 +2755,10 @@ begin
     St('Me.Text = ' + NetStr(M.Caption, True));
     St('Me.ClientSize = New Size(' + IntToStr(M.Width) + ', ' + IntToStr(M.Height) + ')');
     St('Me.StartPosition = FormStartPosition.CenterScreen');
+    L(s, '        Try');
+    L(s, '            Me.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath)');
+    L(s, '        Catch');
+    L(s, '        End Try');
   end
   else
   begin
@@ -2756,6 +2779,7 @@ begin
     St('Text = ' + NetStr(M.Caption, False));
     St('ClientSize = new Size(' + IntToStr(M.Width) + ', ' + IntToStr(M.Height) + ')');
     St('StartPosition = FormStartPosition.CenterScreen');
+    L(s, '        try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { }');
   end;
   for i := 0 to M.Count - 1 do
   begin

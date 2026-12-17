@@ -1,6 +1,6 @@
 # MultiIDE
 
-> **상태: 개발 재개 — 12단계, 버전 0.12.2**
+> **상태: 개발 재개 — 13단계, 버전 0.13.0**
 > 5단계까지 중단됐던 프로젝트를 다시 이어서 개발 중입니다. 완성된 제품은 아닙니다.
 > 알려진 한계는 [11. 현재 한계](#11-현재-한계-다음-단계)를 먼저 확인하세요.
 
@@ -92,7 +92,7 @@ build.bat debug    (디버그)
 | `Debugger`, `DebugBuild` | 디버거 종류(`gdb`/`pdb`/`jdb`), 디버그 정보 포함 빌드 명령 (아래 8장) |
 | `DebugExe`, `DebugCandidates` | 디버거 실행 파일명과 후보 경로(`{exedir}`/`{exeroot}` 치환 가능) |
 
-명령 템플릿에서 쓸 수 있는 자리표시자: `{exe}` `{exedir}` `{exeroot}` `{file}` `{dir}` `{name}` `{out}`(= 소스와 같은 폴더의 `이름.exe`).
+명령 템플릿에서 쓸 수 있는 자리표시자: `{exe}` `{exedir}` `{exeroot}` `{appdir}`(= MultiIDE.exe 폴더) `{file}` `{dir}` `{name}` `{out}`(= 소스와 같은 폴더의 `이름.exe`).
 
 기본 제공 프로필: FPC, FreeBASIC, Borland C/C++ 5.5, g95, gfortran, **OpenCOBOL/GnuCOBOL**, Java(JDK), Python 3, **C#(.NET Framework), VB.NET(.NET Framework)**.
 - g95는 개발이 중단되어 gfortran을 함께 넣었습니다.
@@ -214,6 +214,25 @@ build.bat debug    (디버그)
 - **gfortran**: 소스는 자유 형식 `.f90`으로 생성됩니다. 다른 백엔드와 달리 소스 아래쪽(`MIDE:TAIL:BEGIN~END`)도 디자이너가 다시 만듭니다. 핸들러는 `mide_handlers` 모듈 안의 `! MIDE:STUBS` 줄 위에 추가됩니다. **g95는 폼을 지원하지 않습니다**(필요한 Fortran 2003 기능이 없음).
 - **BCC 5.5**: 비주얼 스타일 매니페스트가 없어 컨트롤이 클래식 모양으로 보입니다. BCC 5.5 자체가 아니라 C89 엄격 모드의 gcc로 검증했습니다.
 - FPC는 `appstyles.res`(비주얼 스타일)를 `templates` 폴더에서 소스 폴더로 자동 복사합니다.
+
+### 앱 아이콘
+
+폼으로 만든 GUI 프로그램은 창 아이콘과 exe 파일 아이콘이 같은 아이콘(`templates/app.ico`)으로 표시됩니다.
+
+| 컴파일러 | exe 아이콘 | 창 아이콘 |
+|---|---|---|
+| FPC | `appstyles.res`에 아이콘+매니페스트 포함, `{$R appstyles.res}` | `LoadIcon(HInstance, MAKEINTRESOURCE(1))` |
+| FreeBASIC | 빌드 명령에 `app.rc` 추가(fbc가 리소스 컴파일) | `LoadIcon(..., 1)` |
+| BCC 5.5 (C) | 빌드 명령에 `app.res` 추가 | `LoadIcon(hInst, MAKEINTRESOURCE(1))` |
+| gfortran | 빌드 명령에 `app.res` 추가(MinGW ld가 링크) | `LoadIconW(..., 1)` |
+| C# / VB.NET | `/win32icon:templates\app.ico` (콘솔 빌드에도 붙음) | exe에 박힌 아이콘을 `Icon.ExtractAssociatedIcon`으로 읽어 폼에 설정 |
+| Java | 배포용 exe(jpackage) `--icon app.ico` | `app.png`를 `setIconImage`로 설정 (배포 시 jar에도 포함) |
+| Python | 배포용 exe(PyInstaller) `--icon app.ico` | 소스 옆 `app.ico`를 `iconbitmap`으로 설정 (배포 시 `--add-data`로 포함) |
+| g95 / OpenCOBOL | 제외 — 폼(GUI) 지원이 없고, 구형 도구 경유 리소스 링크가 검증되지 않았습니다 | 해당 없음 |
+
+- 아이콘 원본은 `templates/app.ico`(16~256px 멀티사이즈) 하나입니다. 바꾸려면 이 파일을 교체하고, `app.res`/`appstyles.res`를 다시 만드세요: `windres -O res -i app.rc -o app.res`, `windres -O res -i appstyles.rc -o appstyles.res` (templates 폴더에서 실행, MinGW의 windres 또는 llvm-windres). Java 창 아이콘용 `templates/app.png`도 같은 그림으로 교체하세요.
+- 폼 소스를 동기화할 때 필요한 파일(`appstyles.res`/`app.rc`+`app.ico`/`app.res`/`app.png`/`app.ico`)이 소스 폴더로 자동 복사됩니다. 아이콘 파일이 없으면 빌드 명령에서 아이콘 인자를 자동으로 빼므로 빌드는 깨지지 않습니다.
+- 탐색기 아이콘 캐시 때문에 이미 있던 exe는 아이콘이 바로 안 바뀔 수 있습니다. 파일 이름을 바꾸거나 탐색기를 다시 시작하면 반영됩니다.
 
 ## 6. 시작 화면과 정보 창
 
@@ -385,7 +404,7 @@ Java 프로필은 **jdb**로 디버깅할 수 있습니다.
 | `profiles/` | 컴파일러 프로필(INI). 파일 하나를 추가하면 컴파일러를 늘릴 수 있습니다 |
 | `samples/` | 언어별 폼 샘플(`.mfm`), COBOL 콘솔 샘플, 디버거 테스트 샘플 |
 | `docs/` | 설계 검토 문서 |
-| `templates/` | 생성되는 FPC 프로그램용 비주얼 스타일 리소스 |
+| `templates/` | 앱 아이콘(`app.ico`/`app.png`)과 생성 프로그램용 리소스(`app.rc`/`app.res`, `appstyles.rc`/`appstyles.res`) |
 | `app.rc`, `app.manifest`, `app.res` | MultiIDE 자체의 매니페스트 리소스 |
 
 `app.res`와 `templates/appstyles.res`는 각각 옆의 `.rc`/`.manifest`에서 만든
