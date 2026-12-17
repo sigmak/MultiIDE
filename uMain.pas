@@ -11,7 +11,7 @@ implementation
 
 uses
   Windows, SysUtils, CommCtrl, CommDlg, ShellAPI, RegExpr,
-  uSci, uUtil, uIni, uProfile, uBuild, uDebug, uComplete, uFind, uFormModel, uCodeGen, uDesigner, uSplash, uNewProject;
+  uSci, uUtil, uIni, uProfile, uBuild, uDebug, uComplete, uFind, uFormModel, uCodeGen, uDesigner, uSplash, uNewProject, uProject;
 
 const
   CLS_MAIN = 'MultiIDEMainWnd';
@@ -28,7 +28,7 @@ const
   IDM_NEXTERR = 145;
   IDM_SETEXE = 161;  IDM_RELOAD = 162;
   IDM_ABOUT = 181;
-  IDM_NEWFORM = 107;  IDM_NEWPROJ = 199;  IDM_TOGGLE = 163;  IDM_PACK = 146;
+  IDM_NEWFORM = 107;  IDM_NEWPROJ = 199;  IDM_ADDFILE = 198;  IDM_TOGGLE = 163;  IDM_PACK = 146;
   IDM_REGSVR = 164;  IDM_OCXINFO = 165;  IDM_NETTYPES = 166;
   IDM_AUTOC_TOGGLE = 167;
   IDM_CALLTIP_TOGGLE = 168;
@@ -563,6 +563,15 @@ var
   bom: Boolean;
 begin
   path := FullPath(APath);
+  if LowerCase(ExtOf(path)) = 'mproj' then
+  begin
+    if (ProjectMain(path) = '') or (LowerCase(ExtOf(ProjectMain(path))) = 'mproj') then
+    begin
+      Msg('프로젝트 파일에 Main 항목이 없습니다:' + #13#10 + path, MB_OK or MB_ICONWARNING);
+      Exit(-1);
+    end;
+    Exit(OpenFile(ProjectMain(path)));
+  end;
   idx := FindDoc(path);
   if idx >= 0 then
   begin
@@ -577,7 +586,9 @@ begin
   end;
   bom := (Length(raw) >= 3) and (raw[1] = #$EF) and (raw[2] = #$BB) and (raw[3] = #$BF);
   if bom then Delete(raw, 1, 3);
-  prof := ProfileForExt(ExtOf(path));
+  prof := ProjectProfile(path);
+  if prof < 0 then prof := ProfileForExt(ExtOf(path));
+  { 프로젝트 밖의 파일은 확장자로 결정 }
   if prof < 0 then prof := ComboProfile;
   { 빈 "제목없음" 문서 하나만 있으면 재사용하지 않고 그냥 추가 }
   idx := AddDoc(path, prof);
@@ -631,7 +642,7 @@ end;
 
 function OpenFilter: UnicodeString;
 begin
-  Result := '지원하는 소스 파일' + #0 + AllExtsFilter + ';*.mfm' + #0 + '모든 파일 (*.*)' + #0 + '*.*' + #0 + #0;
+  Result := '지원하는 소스 파일' + #0 + AllExtsFilter + ';*.mfm;*.mproj' + #0 + '모든 파일 (*.*)' + #0 + '*.*' + #0 + #0;
 end;
 
 procedure DoOpenDialog;
@@ -972,24 +983,63 @@ end;
 
 function SavedExe(const P: TProfile): UnicodeString; forward;
 
+procedure DoAddFile;
+var
+  prof: Integer;
+  dir, ext, flt, p: UnicodeString;
+begin
+  prof := -1;
+  if (Cur >= 0) and (Docs[Cur].Path <> '') then prof := ProjectProfile(Docs[Cur].Path);
+  if prof < 0 then
+  begin
+    Msg('먼저 프로젝트의 파일을 여세요.', MB_OK or MB_ICONINFORMATION);
+    Exit;
+  end;
+  dir := ExtractFilePath(Docs[Cur].Path);
+  flt := AddFileFilter(prof, ext);
+  if not PickFile(True, flt, ext, dir + 'NewFile1.' + ext, p) then Exit;
+  if not FileExists(p) then
+    if not WriteFileBytes(p, NewFileText(p)) then
+    begin
+      Msg('파일을 만들 수 없습니다:' + #13#10 + p, MB_OK or MB_ICONWARNING);
+      Exit;
+    end;
+  OpenFile(p);
+end;
+
 procedure DoNewProject;
 var
   i, prof: Integer;
   gui: Boolean;
+  name, root, main, err: UnicodeString;
 begin
   if Length(Profiles) = 0 then Exit;
   for i := 0 to High(Profiles) do
     ResolveExe(Profiles[i], SavedExe(Profiles[i]));   { 방금 설치한 것도 반영 }
   prof := ComboProfile;
-  if not ShowNewProject(hMain, HFONT(SendMessageW(hCombo, WM_GETFONT, 0, 0)), prof, gui) then Exit;
+  name := 'Project1';
+  root := Settings.Get('Project', 'Root', 'C:\MultiIDE_Projects');
+  if not ShowNewProject(hMain, HFONT(SendMessageW(hCombo, WM_GETFONT, 0, 0)),
+    prof, gui, name, root) then Exit;
+  if not CreateProject(root, name, prof, gui, main, err) then
+  begin
+    Msg(err, MB_OK or MB_ICONWARNING);
+    Exit;
+  end;
+  Settings.SetValue('Project', 'Root', root);
   SendMessageW(hCombo, CB_SETCURSEL, prof, 0);
   if gui then
-    NewForm
-  else
   begin
-    NewFile;
-    SendStr(hSci, SCI_SETTEXT, 0, ConsoleTemplate(Profiles[prof].ExeName));
-  end;
+    NewForm;
+    Docs[Cur].Form.Name := name;
+    Docs[Cur].Form.Caption := name;
+    Docs[Cur].Form.ResetUndo;
+    Docs[Cur].Path := main;
+    Docs[Cur].Title := name + '.mfm';
+    SaveDoc(Cur, False);   { .mfm 저장 + 소스 생성 }
+  end
+  else
+    OpenFile(main);
 end;
 
 { 현재 열린 소스에서 핸들러 정의를 찾아 본문으로 이동 }
@@ -1303,6 +1353,9 @@ begin
 end;
 
 function ResolveTarget(out Path: UnicodeString; out Prof: Integer): Boolean;
+var
+  i: Integer;
+  main: UnicodeString;
 begin
   Result := False;
   Path := '';
@@ -1320,6 +1373,16 @@ begin
     Path := Docs[Cur].Path;
   end;
   Prof := Docs[Cur].Prof;
+  main := ProjectBuildFile(Path);
+  if main <> '' then
+  begin
+    { 프로젝트: 수정한 파일을 모두 저장하고 메인 소스를 빌드 }
+    for i := 0 to High(Docs) do
+      if Docs[i].Modified then
+        if not SaveDoc(i, False) then Exit;
+    Prof := ProjectProfile(Path);
+    Path := main;
+  end;
   Result := Path <> '';
 end;
 
@@ -1410,7 +1473,7 @@ begin
   ReadDirectives(path, hasFl, fl, gui, autoFl);
   if not hasFl then fl := Profiles[p].Flags;
   if autoFl <> '' then fl := Trim(fl + ' ' + autoFl);
-  cmd := ExpandCmd(tpl, Profiles[p], path, fl);
+  cmd := AddSources(ExpandCmd(tpl, Profiles[p], path, fl), path, p);
   ClearOut;
   AddOut('> ' + cmd, 0);
   if ReErr = nil then ReErr := TRegExpr.Create;
@@ -4306,6 +4369,7 @@ begin
   mb := CreateMenu;
   m := CreatePopupMenu;
   AddItem(m, IDM_NEWPROJ, '새 프로젝트(&P)...');
+  AddItem(m, IDM_ADDFILE, '프로젝트에 파일 추가(&I)...');
   AddItem(m, IDM_NEW, '새 파일(&N)' + #9 + 'Ctrl+N');
   AddItem(m, IDM_NEWFORM, '새 폼(&F)' + #9 + 'Ctrl+Shift+N');
   AddItem(m, IDM_TOGGLE, '폼/소스 전환(&D)' + #9 + 'F12');
@@ -4500,6 +4564,7 @@ procedure DoCommand(Id: Integer; Notify: Integer);
 begin
   case Id of
     IDM_NEWPROJ: DoNewProject;
+    IDM_ADDFILE: DoAddFile;
     IDM_NEW: NewFile;
     IDM_OPEN: DoOpenDialog;
     IDM_SAVE: SaveDoc(Cur, False);

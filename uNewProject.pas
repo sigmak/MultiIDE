@@ -8,20 +8,22 @@ uses
   Windows;
 
 { 확인하면 True. ProfIdx = 선택한 컴파일러, Gui = 폼 프로젝트 여부 }
-function ShowNewProject(Owner: HWND; Font: HFONT; var ProfIdx: Integer; out Gui: Boolean): Boolean;
+function ShowNewProject(Owner: HWND; Font: HFONT; var ProfIdx: Integer; out Gui: Boolean;
+  var ProjName, ProjRoot: UnicodeString): Boolean;
 function ConsoleTemplate(const ExeName: UnicodeString): RawByteString;
 
 implementation
 
 uses
-  Messages, SysUtils, ShellAPI, CommCtrl, uProfile, uCodeGen;
+  Messages, SysUtils, ShellAPI, CommCtrl, ActiveX, ShlObj, uProfile, uCodeGen;
 
 const
   CLS = 'MultiIDENewProject';
-  ID_LIST = 10; ID_CONSOLE = 11; ID_GUI = 12; ID_WEB = 13;
+  ID_LIST = 10; ID_CONSOLE = 11; ID_GUI = 12; ID_WEB = 13; ID_BROWSE = 14;
 
 var
-  hDlg, hList, hInfo, hCon, hGui, hWeb, hOk: HWND;
+  hDlg, hList, hInfo, hCon, hGui, hWeb, hOk, hName, hRoot: HWND;
+  NameText, RootText: UnicodeString;
   Done, Accepted, IsGui: Boolean;
   Sel: Integer;
 
@@ -111,6 +113,39 @@ begin
   end;
 end;
 
+function EditText(Wnd: HWND): UnicodeString;
+var
+  buf: array[0..519] of WideChar;
+begin
+  GetWindowTextW(Wnd, @buf[0], Length(buf));
+  Result := Trim(UnicodeString(PWideChar(@buf[0])));
+end;
+
+function ValidName(const S: UnicodeString): Boolean;
+var
+  i: Integer;
+begin
+  Result := (S <> '') and CharInSet(S[1], ['A'..'Z', 'a'..'z']);
+  for i := 2 to Length(S) do
+    Result := Result and CharInSet(S[i], ['A'..'Z', 'a'..'z', '0'..'9', '_']);
+end;
+
+procedure BrowseRoot(Wnd: HWND);
+var
+  bi: TBrowseInfoW;
+  pidl: PItemIDList;
+  buf: array[0..MAX_PATH] of WideChar;
+begin
+  FillChar(bi, SizeOf(bi), 0);
+  bi.hwndOwner := Wnd;
+  bi.lpszTitle := '프로젝트를 만들 위치';
+  bi.ulFlags := BIF_RETURNONLYFSDIRS;
+  pidl := SHBrowseForFolderW(@bi);
+  if pidl = nil then Exit;
+  if SHGetPathFromIDListW(pidl, @buf[0]) then SetWindowTextW(hRoot, @buf[0]);
+  CoTaskMemFree(pidl);
+end;
+
 function DlgProc(Wnd: HWND; Msg: UINT; wp: WPARAM; lp: LPARAM): LRESULT; stdcall;
 begin
   Result := 0;
@@ -120,9 +155,19 @@ begin
         ID_WEB:
           ShellExecuteW(Wnd, 'open',
             PWideChar(InstallUrl(Profiles[Sel].ExeName)), nil, nil, SW_SHOWNORMAL);
+        ID_BROWSE:
+          BrowseRoot(Wnd);
         IDOK:
           if IsWindowEnabled(hOk) then
           begin
+            NameText := EditText(hName);
+            RootText := EditText(hRoot);
+            if (not ValidName(NameText)) or (RootText = '') then
+            begin
+              MessageBoxW(Wnd, '이름은 영문자로 시작하고 영문/숫자/_ 만 쓸 수 있습니다. 위치도 입력하세요.',
+                '새 프로젝트', MB_OK or MB_ICONWARNING);
+              Exit;
+            end;
             IsGui := SendMessageW(hGui, BM_GETCHECK, 0, 0) = BST_CHECKED;
             Accepted := True;
             Done := True;
@@ -141,7 +186,8 @@ begin
   end;
 end;
 
-function ShowNewProject(Owner: HWND; Font: HFONT; var ProfIdx: Integer; out Gui: Boolean): Boolean;
+function ShowNewProject(Owner: HWND; Font: HFONT; var ProfIdx: Integer; out Gui: Boolean;
+  var ProjName, ProjRoot: UnicodeString): Boolean;
 var
   wc: WNDCLASSW;
   m: TMsg;
@@ -190,7 +236,7 @@ begin
   wc.lpszClassName := CLS;
   RegisterClassW(wc);   { 두 번째 호출부터는 실패해도 무방 }
 
-  r.Left := 0; r.Top := 0; r.Right := S_(560); r.Bottom := S_(400);
+  r.Left := 0; r.Top := 0; r.Right := S_(560); r.Bottom := S_(470);
   AdjustWindowRect(r, WS_CAPTION or WS_SYSMENU, False);
   hDlg := CreateWindowExW(WS_EX_DLGMODALFRAME or WS_EX_CONTROLPARENT, CLS, '새 프로젝트',
     WS_POPUP or WS_CAPTION or WS_SYSMENU, 200, 150,
@@ -206,11 +252,17 @@ begin
   AddColumn(1, '설치', 90, LVCFMT_CENTER);
   hInfo := Child('EDIT', '', ES_MULTILINE or ES_READONLY, 12, 236, 536, 58, 0);
   hCon := Child('BUTTON', '콘솔 (도스창)', BS_AUTORADIOBUTTON or WS_GROUP or WS_TABSTOP,
-    12, 308, 160, 22, ID_CONSOLE);
-  hGui := Child('BUTTON', 'GUI (폼 디자이너)', BS_AUTORADIOBUTTON, 190, 308, 180, 22, ID_GUI);
-  hWeb := Child('BUTTON', '다운로드 페이지', WS_GROUP or WS_TABSTOP, 12, 352, 140, 30, ID_WEB);
-  hOk := Child('BUTTON', '만들기', BS_DEFPUSHBUTTON or WS_TABSTOP, 352, 352, 94, 30, IDOK);
-  Child('BUTTON', '취소', WS_TABSTOP, 454, 352, 94, 30, IDCANCEL);
+    12, 300, 160, 22, ID_CONSOLE);
+  hGui := Child('BUTTON', 'GUI (폼 디자이너)', BS_AUTORADIOBUTTON, 190, 300, 180, 22, ID_GUI);
+  Child('STATIC', '이름', 0, 12, 340, 50, 20, 0);
+  hName := Child('EDIT', ProjName, WS_BORDER or WS_TABSTOP or WS_GROUP or ES_AUTOHSCROLL,
+    70, 336, 478, 24, 0);
+  Child('STATIC', '위치', 0, 12, 374, 50, 20, 0);
+  hRoot := Child('EDIT', ProjRoot, WS_BORDER or WS_TABSTOP or ES_AUTOHSCROLL, 70, 370, 390, 24, 0);
+  Child('BUTTON', '찾아보기', WS_TABSTOP, 468, 368, 80, 28, ID_BROWSE);
+  hWeb := Child('BUTTON', '다운로드 페이지', WS_GROUP or WS_TABSTOP, 12, 424, 140, 30, ID_WEB);
+  hOk := Child('BUTTON', '만들기', BS_DEFPUSHBUTTON or WS_TABSTOP, 352, 424, 94, 30, IDOK);
+  Child('BUTTON', '취소', WS_TABSTOP, 454, 424, 94, 30, IDCANCEL);
   SendMessageW(hCon, BM_SETCHECK, BST_CHECKED, 0);
 
   for i := 0 to High(Profiles) do
@@ -249,7 +301,12 @@ begin
 
   Result := Accepted;
   Gui := IsGui;
-  if Accepted then ProfIdx := Sel;
+  if Accepted then
+  begin
+    ProfIdx := Sel;
+    ProjName := NameText;
+    ProjRoot := RootText;
+  end;
 end;
 
 end.
