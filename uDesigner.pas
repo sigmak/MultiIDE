@@ -21,10 +21,12 @@ const
 type
   TNotifyProc = procedure;
   TCompProc = procedure(Idx: Integer);
+  TEventProc = procedure(Idx: Integer; const Ev: UnicodeString);   // Idx=-1 이면 폼 이벤트
 
 var
   OnDesignChanged: TNotifyProc = nil;       // 모델이 바뀜 (수정 표시용)
-  OnDesignDblClick: TCompProc = nil;        // 컴포넌트 더블클릭 (핸들러 생성/이동)
+  OnDesignDblClick: TCompProc = nil;        // 컴포넌트 더블클릭 (대표 핸들러 생성/이동)
+  OnDesignEventDblClick: TEventProc = nil;  // 이벤트 행 더블클릭 (해당 이벤트 핸들러 생성/이동)
 
 procedure CreateDesigner(Parent: HWND; Inst: HINST; ADpi: Integer; UIFont: HFONT);
 procedure SetDesignModel(M: TFormModel);
@@ -47,12 +49,12 @@ procedure DesignerEndEdit(Apply: Boolean);
 implementation
 
 uses
-  SysUtils, uCodeGen;
+  SysUtils, uIni, uCodeGen;
 
 type
   TDragMode = (dmNone, dmMove, dmResize, dmFormResize, dmBand);
 
-  TRowKind = (rkNormal, rkHeader, rkReadOnly, rkBool);
+  TRowKind = (rkNormal, rkHeader, rkReadOnly, rkBool, rkChoice);
 
   TPropRow = record
     Key, Lbl, Value, Desc: UnicodeString;
@@ -79,6 +81,27 @@ var
   ToolSel: Integer = 0;                     { 0 = 포인터, 1.. = 컴포넌트 종류+1 }
   Rows: array of TPropRow;
   EditRow: Integer = -1;
+  CustColors: array[0..15] of DWORD = ($FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF,
+    $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF,
+    $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF);
+
+type
+  TChooseColorW = record
+    lStructSize: DWORD;
+    hwndOwner: HWND;
+    hInstance: HINST;
+    rgbResult: DWORD;
+    lpCustColors: Pointer;
+    Flags: DWORD;
+    lCustData: LPARAM;
+    lpfnHook: Pointer;
+    lpTemplateName: PWideChar;
+  end;
+
+function ChooseColorW(var CC: TChooseColorW): BOOL; stdcall;
+  external 'comdlg32.dll' name 'ChooseColorW';
+
+var
   OldEditProc: Pointer = nil;
 
   DragMode: TDragMode = dmNone;
@@ -548,6 +571,17 @@ begin
   else if K = 'WinClass' then Result := '사용자 컨트롤의 윈도우 클래스 또는 형식 이름.'
   else if K = 'LibPath' then Result := '사용자 컨트롤이 들어 있는 DLL / 어셈블리 경로.'
   else if K = 'StyleHex' then Result := '윈도우 스타일(16진수). 비우면 기본값.'
+  else if K = 'ForeColor' then Result := '글자 색상. #RRGGBB 또는 색상 이름(red 등), 비우면 기본. 더블클릭하면 색상 선택 대화상자가 열립니다.'
+  else if K = 'BackColor' then Result := '배경 색상. #RRGGBB 또는 색상 이름, 비우면 기본. 더블클릭하면 색상 선택 대화상자가 열립니다.'
+  else if K = 'FontName' then Result := '글꼴 이름. 비우면 기본 글꼴(Segoe UI).'
+  else if K = 'FontBold' then Result := '굵은 글꼴 여부.'
+  else if K = 'TextAlign' then Result := '텍스트 정렬(Left/Center/Right).'
+  else if K = 'Items' then Result := '목록 항목. | 로 구분합니다. 예: Apple|Banana|Cherry'
+  else if K = 'ReadOnly' then Result := '읽기 전용 여부. ComboBox 는 드롭다운 목록 전용이 됩니다.'
+  else if K = 'MaxLength' then Result := '최대 입력 길이. 0 이면 제한 없음.'
+  else if K = 'TabStop' then Result := 'Tab 키로 포커스를 받을지 여부.'
+  else if Pos('Event:', K) = 1 then Result := Copy(K, 7, MaxInt) + ' 이벤트 핸들러 이름. 비우면 연결 해제. 더블클릭하면 핸들러를 만들거나 소스로 이동합니다.'
+  else if Pos('FormEvent:', K) = 1 then Result := '폼 ' + Copy(K, 11, MaxInt) + ' 이벤트 핸들러 이름. 비우면 연결 해제. 더블클릭하면 핸들러를 만들거나 소스로 이동합니다.'
   else if K = 'Handler' then Result := '이벤트 핸들러 이름. 더블클릭하면 핸들러를 만들거나 소스로 이동합니다.'
   else if K = 'Type' then Result := '컴포넌트 종류(읽기 전용).'
   else if K = 'TabOrder' then Result := '탭 순서 = 겹침 순서(읽기 전용). PageUp/PageDown 으로 바꿉니다.'
@@ -583,6 +617,21 @@ end;
 procedure AddBoolRow(const K, Lb: UnicodeString; B: Boolean);
 begin
   AddRowK(K, Lb, BoolStr(B), rkBool);
+end;
+
+procedure AddChoiceRow(const K, Lb, V: UnicodeString);
+begin
+  AddRowK(K, Lb, V, rkChoice);
+end;
+
+function AlignStr(A: Integer): UnicodeString;
+begin
+  case A of
+    1: Result := 'Center';
+    2: Result := 'Right';
+  else
+    Result := 'Left';
+  end;
 end;
 
 { 설명 영역 갱신. RowIdx < 0 이면 기본 안내를 표시한다. }
@@ -667,8 +716,10 @@ end;
 
 procedure RebuildProps;
 var
-  i, hc: Integer;
+  i, hc, j: Integer;
   c: TComp;
+  evs: TWideArray;
+  hh: UnicodeString;
 begin
   SetLength(Rows, 0);
   if Model <> nil then
@@ -679,7 +730,16 @@ begin
       if PropTab = 1 then
       begin
         AddHeader('Events');
-        AddReadOnly('', 'Form events', '폼 자체 이벤트는 코드 생성에 없습니다');
+        evs := FormEventNames;
+        for j := 0 to High(evs) do
+        begin
+          hh := EventHandlerOf(Model.FormEvents, evs[j]);
+          if hh <> '' then
+            AddRow('FormEvent:' + evs[j], evs[j] + ' (연결됨)', hh)
+          else
+            AddRow('FormEvent:' + evs[j], evs[j], hh);
+        end;
+        AddReadOnly('', 'Hint', '이벤트 행 더블클릭: 핸들러 생성/소스 이동');
       end
       else
       begin
@@ -693,8 +753,15 @@ begin
         AddRow('Height', 'Height', IntToStr(Model.Height));
         AddHeader('Info');
         hc := 0;
+        evs := FormEventNames;
+        for j := 0 to High(evs) do
+          if EventHandlerOf(Model.FormEvents, evs[j]) <> '' then Inc(hc);
         for i := 0 to Model.Count - 1 do
-          if Model.Comps[i].Handler <> '' then Inc(hc);
+        begin
+          evs := EventsForKind(Model.Comps[i].Kind);
+          for j := 0 to High(evs) do
+            if CompEventHandler(Model.Comps[i], evs[j]) <> '' then Inc(hc);
+        end;
         AddReadOnly('', 'Components', IntToStr(Model.Count));
         AddReadOnly('', 'Handlers', IntToStr(hc));
         AddReadOnly('', 'Backend', Model.Backend);
@@ -705,15 +772,21 @@ begin
       c := Model.Comps[Model.Sel];
       if PropTab = 1 then
       begin
-        { 이벤트 탭 }
+        { 이벤트 탭: 백엔드가 지원하는 이벤트 행 목록 }
         AddHeader('Events');
         if KindHasEvent(c.Kind) then
         begin
-          AddReadOnly('', 'Event', KindEventLabel(c.Kind));
-          AddRow('Handler', 'Handler', c.Handler);
-          if c.Handler <> '' then AddReadOnly('', 'Status', '연결됨')
-          else AddReadOnly('', 'Status', '미연결');
-          AddReadOnly('', 'Hint', 'Handler 행 더블클릭: 핸들러 생성/소스 이동');
+          evs := EventsForKind(c.Kind);
+          for j := 0 to High(evs) do
+          begin
+            if not EventSupported(Model.Backend, c.Kind, evs[j]) then Continue;
+            hh := CompEventHandler(c, evs[j]);
+            if hh <> '' then
+              AddRow('Event:' + evs[j], evs[j] + ' (연결됨)', hh)
+            else
+              AddRow('Event:' + evs[j], evs[j], hh);
+          end;
+          AddReadOnly('', 'Hint', '이벤트 행 더블클릭: 핸들러 생성/소스 이동');
         end
         else
           AddReadOnly('', 'Event', '이 컴포넌트에는 이벤트가 없습니다');
@@ -738,7 +811,17 @@ begin
             AddRow('Caption', 'Caption', c.Caption);
           end;
         end;
+        if PropSupported(Model.Backend, c.Kind, 'ForeColor') then
+          AddRow('ForeColor', 'ForeColor', c.ForeColor);
+        if PropSupported(Model.Backend, c.Kind, 'BackColor') then
+          AddRow('BackColor', 'BackColor', c.BackColor);
+        if PropSupported(Model.Backend, c.Kind, 'FontName') then
+          AddRow('FontName', 'Font name', c.FontName);
         AddRow('FontSize', 'Font size (pt)', IntToStr(c.FontSize));
+        if PropSupported(Model.Backend, c.Kind, 'FontBold') then
+          AddBoolRow('FontBold', 'Font bold', c.FontBold);
+        if PropSupported(Model.Backend, c.Kind, 'TextAlign') then
+          AddChoiceRow('TextAlign', 'TextAlign', AlignStr(c.TextAlign));
         AddHeader('Layout');
         AddRow('Left', 'Left', IntToStr(c.Left));
         AddRow('Top', 'Top', IntToStr(c.Top));
@@ -747,12 +830,24 @@ begin
         AddHeader('Behavior');
         AddBoolRow('Enabled', 'Enabled', c.Enabled);
         AddBoolRow('Visible', 'Visible', c.Visible);
+        if PropSupported(Model.Backend, c.Kind, 'TabStop') then
+          AddBoolRow('TabStop', 'TabStop', c.TabStop);
+        if PropSupported(Model.Backend, c.Kind, 'ReadOnly') then
+          AddBoolRow('ReadOnly', 'ReadOnly', c.ReadOnly);
         if c.Kind in [ckCheckBox, ckRadioButton] then AddBoolRow('Checked', 'Checked', c.Checked);
-        if KindHasValue(c.Kind) then
+        if KindHasValue(c.Kind) or PropSupported(Model.Backend, c.Kind, 'Items') or
+          PropSupported(Model.Backend, c.Kind, 'MaxLength') then
         begin
           AddHeader('Data');
-          AddRow('Value', 'Value', IntToStr(c.Value));
-          AddRow('Max', 'Max', IntToStr(c.MaxV));
+          if KindHasValue(c.Kind) then
+          begin
+            AddRow('Value', 'Value', IntToStr(c.Value));
+            AddRow('Max', 'Max', IntToStr(c.MaxV));
+          end;
+          if PropSupported(Model.Backend, c.Kind, 'Items') then
+            AddRow('Items', 'Items (a|b|c)', c.Items);
+          if PropSupported(Model.Backend, c.Kind, 'MaxLength') then
+            AddRow('MaxLength', 'MaxLength', IntToStr(c.MaxLength));
         end;
         if c.Kind = ckCustom then
         begin
@@ -778,8 +873,9 @@ end;
 
 function ApplyProp(RowIdx: Integer; const T: UnicodeString): Boolean;
 var
-  k, oldName, sfx: UnicodeString;
-  v, idx: Integer;
+  k, oldName, sfx, ev: UnicodeString;
+  v, idx, j: Integer;
+  evs: TWideArray;
   c: ^TComp;
   tt: UnicodeString;
 begin
@@ -796,6 +892,11 @@ begin
       Model.Name := tt;
     end
     else if k = 'Caption' then Model.Caption := tt
+    else if Pos('FormEvent:', k) = 1 then
+    begin
+      if (tt <> '') and not IsValidIdent(tt) then Exit;
+      SetEventHandler(Model.FormEvents, Copy(k, 11, MaxInt), tt);
+    end
     else if k = 'Width' then
     begin
       v := StrToIntDef(tt, -1);
@@ -822,6 +923,13 @@ begin
       oldName := c^.Name;
       sfx := KindEventSuffix(c^.Kind);
       if c^.Handler = oldName + sfx then c^.Handler := tt + sfx;   { 기본 이름 핸들러는 같이 변경 }
+      evs := EventsForKind(c^.Kind);
+      for j := 0 to High(evs) do
+      begin
+        ev := CompEventHandler(c^, evs[j]);
+        if ev = oldName + '_' + evs[j] then
+          SetCompEventHandler(c^, evs[j], tt + '_' + evs[j]);
+      end;
       c^.Name := tt;
     end
     else if k = 'Caption' then c^.Caption := tt
@@ -885,6 +993,42 @@ begin
       if (tt <> '') and not IsValidIdent(tt) then Exit;
       c^.Handler := tt;
     end
+    else if Pos('Event:', k) = 1 then
+    begin
+      if (tt <> '') and not IsValidIdent(tt) then Exit;
+      SetCompEventHandler(c^, Copy(k, 7, MaxInt), tt);
+    end
+    else if k = 'ForeColor' then
+    begin
+      if (tt <> '') and (NormalizeColor(tt) = '') then Exit;
+      c^.ForeColor := NormalizeColor(tt);
+    end
+    else if k = 'BackColor' then
+    begin
+      if (tt <> '') and (NormalizeColor(tt) = '') then Exit;
+      c^.BackColor := NormalizeColor(tt);
+    end
+    else if k = 'FontName' then c^.FontName := tt
+    else if k = 'FontBold' then
+      c^.FontBold := (LowerCase(tt) = 'true') or (tt = '1') or (LowerCase(tt) = 'yes')
+    else if k = 'TextAlign' then
+    begin
+      if (LowerCase(tt) = 'left') or (tt = '0') then c^.TextAlign := 0
+      else if (LowerCase(tt) = 'center') or (tt = '1') then c^.TextAlign := 1
+      else if (LowerCase(tt) = 'right') or (tt = '2') then c^.TextAlign := 2
+      else Exit;
+    end
+    else if k = 'Items' then c^.Items := tt
+    else if k = 'ReadOnly' then
+      c^.ReadOnly := (LowerCase(tt) = 'true') or (tt = '1') or (LowerCase(tt) = 'yes')
+    else if k = 'MaxLength' then
+    begin
+      v := StrToIntDef(tt, -1);
+      if v < 0 then Exit;
+      c^.MaxLength := v;
+    end
+    else if k = 'TabStop' then
+      c^.TabStop := (LowerCase(tt) = 'true') or (tt = '1') or (LowerCase(tt) = 'yes')
     else Exit;
   end;
   Model.Commit;
@@ -902,7 +1046,7 @@ begin
   if EditRow < 0 then Exit;
   row := EditRow;
   EditRow := -1;
-  if (row <= High(Rows)) and (Rows[row].Kind = rkBool) then
+  if (row <= High(Rows)) and (Rows[row].Kind in [rkBool, rkChoice]) then
   begin
     n := GetWindowTextLengthW(hPBool);
     SetLength(buf, n);
@@ -940,10 +1084,25 @@ begin
   pt.Y := r.Top;
   MapWindowPoints(hProps, hParentWnd, pt, 1);
   EditRow := RowIdx;
-  if Rows[RowIdx].Kind = rkBool then
+  if Rows[RowIdx].Kind in [rkBool, rkChoice] then
   begin
-    if Rows[RowIdx].Value = 'True' then SendMessageW(hPBool, CB_SETCURSEL, 0, 0)
-    else SendMessageW(hPBool, CB_SETCURSEL, 1, 0);
+    SendMessageW(hPBool, CB_RESETCONTENT, 0, 0);
+    if Rows[RowIdx].Kind = rkChoice then
+    begin
+      SendMessageW(hPBool, CB_ADDSTRING, 0, LPARAM(PWideChar(UnicodeString('Left'))));
+      SendMessageW(hPBool, CB_ADDSTRING, 0, LPARAM(PWideChar(UnicodeString('Center'))));
+      SendMessageW(hPBool, CB_ADDSTRING, 0, LPARAM(PWideChar(UnicodeString('Right'))));
+      if Rows[RowIdx].Value = 'Center' then SendMessageW(hPBool, CB_SETCURSEL, 1, 0)
+      else if Rows[RowIdx].Value = 'Right' then SendMessageW(hPBool, CB_SETCURSEL, 2, 0)
+      else SendMessageW(hPBool, CB_SETCURSEL, 0, 0);
+    end
+    else
+    begin
+      SendMessageW(hPBool, CB_ADDSTRING, 0, LPARAM(PWideChar(UnicodeString('True'))));
+      SendMessageW(hPBool, CB_ADDSTRING, 0, LPARAM(PWideChar(UnicodeString('False'))));
+      if Rows[RowIdx].Value = 'True' then SendMessageW(hPBool, CB_SETCURSEL, 0, 0)
+      else SendMessageW(hPBool, CB_SETCURSEL, 1, 0);
+    end;
     MoveWindow(hPBool, pt.X, pt.Y, r.Right - r.Left - colX, S(160), True);
     ShowWindow(hPBool, SW_SHOW);
     SetFocus(hPBool);
@@ -955,6 +1114,31 @@ begin
     ShowWindow(hPEdit, SW_SHOW);
     SetFocus(hPEdit);
     SendMessageW(hPEdit, EM_SETSEL, 0, -1);
+  end;
+end;
+
+{ 색상 행 더블클릭: ChooseColor 대화상자 }
+procedure PickColor(RowIdx: Integer);
+var
+  cc: TChooseColorW;
+  r, g, b: Integer;
+  hex: UnicodeString;
+begin
+  if (RowIdx < 0) or (RowIdx > High(Rows)) then Exit;
+  FillChar(cc, SizeOf(cc), 0);
+  cc.lStructSize := SizeOf(cc);
+  cc.hwndOwner := hParentWnd;
+  if ColorRGB(Rows[RowIdx].Value, r, g, b) then
+    cc.rgbResult := DWORD(r) or (DWORD(g) shl 8) or (DWORD(b) shl 16);
+  cc.lpCustColors := @CustColors[0];
+  cc.Flags := 1 or 2;   { CC_RGBINIT or CC_FULLOPEN }
+  if ChooseColorW(cc) then
+  begin
+    r := cc.rgbResult and $FF;
+    g := (cc.rgbResult shr 8) and $FF;
+    b := (cc.rgbResult shr 16) and $FF;
+    hex := '#' + IntToHex(r, 2) + IntToHex(g, 2) + IntToHex(b, 2);
+    ApplyProp(RowIdx, hex);
   end;
 end;
 
@@ -1060,14 +1244,19 @@ procedure DrawComp(dc: HDC; const C: TComp; const R: TRect);
 var
   rr, rt, rc2: TRect;
   pen, oldPen: HGDIOBJ;
-  k2, bs, cy, d, cw, rh: Integer;
+  k2, bs, cy, d, cw, rh, cr, cg, cb: Integer;
   t: UnicodeString;
   face: COLORREF;
 begin
   rr := R;
   t := C.Caption;
   face := GetSysColor(COLOR_BTNFACE);
-  SetTextColor(dc, RGB(30, 30, 30));
+  if ColorRGB(C.BackColor, cr, cg, cb) then
+    GBox(dc, rr.Left, rr.Top, rr.Right, rr.Bottom, RGB(cr, cg, cb), RGB(cr, cg, cb), 0);
+  if ColorRGB(C.ForeColor, cr, cg, cb) then
+    SetTextColor(dc, RGB(cr, cg, cb))
+  else
+    SetTextColor(dc, RGB(30, 30, 30));
   SetBkMode(dc, TRANSPARENT);
   case C.Kind of
     ckButton:
@@ -2376,7 +2565,24 @@ begin
         sel := Integer(SendMessageW(hProps, LB_GETCURSEL, 0, 0));
         if (sel >= 0) and (sel <= High(Rows)) and (Model <> nil) then
         begin
-          if (Rows[sel].Key = 'Handler') and (Model.Sel >= 0) and
+          if (Pos('Event:', Rows[sel].Key) = 1) and (Model.Sel >= 0) and
+            Assigned(OnDesignEventDblClick) then
+          begin
+            EndEdit(True);
+            OnDesignEventDblClick(Model.Sel, Copy(Rows[sel].Key, 7, MaxInt));
+          end
+          else if (Pos('FormEvent:', Rows[sel].Key) = 1) and
+            Assigned(OnDesignEventDblClick) then
+          begin
+            EndEdit(True);
+            OnDesignEventDblClick(-1, Copy(Rows[sel].Key, 11, MaxInt));
+          end
+          else if (Rows[sel].Key = 'ForeColor') or (Rows[sel].Key = 'BackColor') then
+          begin
+            EndEdit(False);
+            PickColor(sel);
+          end
+          else if (Rows[sel].Key = 'Handler') and (Model.Sel >= 0) and
             KindHasEvent(Model.Comps[Model.Sel].Kind) and Assigned(OnDesignDblClick) then
           begin
             EndEdit(True);

@@ -9,7 +9,7 @@ unit uCodeGen;
 interface
 
 uses
-  SysUtils, uFormModel;
+  SysUtils, uIni, uFormModel;
 
 const
   GEN_FPC  = 'fpc-win32';
@@ -24,6 +24,10 @@ const
 function CodeGenKnown(const Id: UnicodeString): Boolean;
 { 이 컴파일러(코드 생성기)에서 만들 수 있는 컴포넌트인지 }
 function KindSupported(const Backend: UnicodeString; K: TCompKind): Boolean;
+{ 이 백엔드에서 속성창에 보여줄 속성인지 (ForeColor/FontName/TextAlign/Items/ReadOnly/MaxLength/TabStop 등) }
+function PropSupported(const Backend: UnicodeString; K: TCompKind; const Prop: UnicodeString): Boolean;
+{ 이 백엔드에서 연결할 수 있는 이벤트인지 }
+function EventSupported(const Backend: UnicodeString; K: TCompKind; const Ev: UnicodeString): Boolean;
 { 새 소스 파일 전체 }
 function NewSourceText(M: TFormModel): UnicodeString;
 { 기존 소스의 자동 생성 영역 갱신 + 없는 핸들러 골격 추가 }
@@ -83,6 +87,176 @@ begin
   else
     Result := True;   { 백엔드 미정: 붙여넣기를 막지 않는다 }
   end;
+end;
+
+
+function IsWin32Bk(B: TBk): Boolean;
+begin
+  Result := B in [bkFpc, bkFb, bkC, bkF90];
+end;
+
+function PropSupported(const Backend: UnicodeString; K: TCompKind; const Prop: UnicodeString): Boolean;
+var
+  b: TBk;
+begin
+  b := BkOf(Backend);
+  if Prop = 'ForeColor' then
+    Result := (not IsWin32Bk(b)) and (K <> ckCustom)
+  else if Prop = 'BackColor' then
+    Result := (not IsWin32Bk(b)) and (K <> ckCustom)
+  else if (Prop = 'FontName') or (Prop = 'FontBold') then
+    Result := K <> ckCustom
+  else if Prop = 'TextAlign' then
+  begin
+    Result := K in [ckButton, ckLabel, ckEdit, ckMemo, ckCheckBox, ckRadioButton, ckRichText, ckLinkLabel];
+    if (b in [bkPy, bkJava]) and (K in [ckMemo, ckRichText]) then Result := False;
+  end
+  else if Prop = 'Items' then
+    Result := K in [ckListBox, ckComboBox, ckCheckedListBox]
+  else if Prop = 'ReadOnly' then
+    Result := K in [ckEdit, ckMemo, ckRichText, ckMaskedTextBox, ckComboBox]
+  else if Prop = 'MaxLength' then
+  begin
+    Result := K in [ckEdit, ckMemo, ckRichText, ckMaskedTextBox];
+    if (b = bkPy) and (K <> ckEdit) then Result := False;
+  end
+  else if Prop = 'TabStop' then
+    Result := not KindIsFrame(K)
+  else
+    Result := True;
+end;
+
+{ Win32 알림 코드. 지원하지 않으면 False }
+function Win32Notify(K: TCompKind; const Ev: UnicodeString; out Code: Integer): Boolean;
+begin
+  Result := True;
+  Code := 0;
+  if Ev = KindPrimaryEvent(K) then
+  begin
+    case K of
+      ckEdit, ckMemo, ckRichText: Code := 768;          { EN_CHANGE }
+      ckListBox, ckComboBox: Code := 1;                 { LBN/CBN_SELCHANGE }
+      ckTrackBar: Code := 1000;                         { WM_HSCROLL 전달 }
+      ckTreeView: Code := -451;                         { TVN_SELCHANGEDW }
+      ckListView: Code := -101;                         { LVN_ITEMCHANGED }
+      ckTabControl: Code := -551;                       { TCN_SELCHANGE }
+      ckNumeric: Code := -722;                          { UDN_DELTAPOS }
+    else
+      Code := 0;                                        { BN/STN_CLICKED }
+    end;
+  end
+  else if Ev = 'Click' then
+  begin
+    if K in [ckButton, ckCheckBox, ckRadioButton, ckLabel] then Code := 0
+    else Result := False;
+  end
+  else if Ev = 'CheckedChanged' then
+  begin
+    if K in [ckCheckBox, ckRadioButton] then Code := 0
+    else Result := False;
+  end
+  else if Ev = 'DoubleClick' then
+  begin
+    case K of
+      ckButton, ckCheckBox, ckRadioButton: Code := 5;   { BN_DBLCLK }
+      ckLabel: Code := 1;                               { STN_DBLCLK }
+      ckListBox, ckComboBox: Code := 2;                 { LBN/CBN_DBLCLK }
+      ckTreeView, ckListView: Code := -3;               { NM_DBLCLK }
+    else
+      Result := False;
+    end;
+  end
+  else if Ev = 'GotFocus' then
+  begin
+    case K of
+      ckEdit, ckMemo, ckRichText: Code := 256;          { EN_SETFOCUS }
+      ckListBox: Code := 4;                             { LBN_SETFOCUS }
+      ckComboBox: Code := 3;                            { CBN_SETFOCUS }
+    else
+      Result := False;
+    end;
+  end
+  else if Ev = 'LostFocus' then
+  begin
+    case K of
+      ckEdit, ckMemo, ckRichText: Code := 512;          { EN_KILLFOCUS }
+      ckListBox: Code := 5;                             { LBN_KILLFOCUS }
+      ckComboBox: Code := 4;                            { CBN_KILLFOCUS }
+    else
+      Result := False;
+    end;
+  end
+  else if Ev = 'TextChanged' then
+  begin
+    if K = ckComboBox then Code := 5                    { CBN_EDITCHANGE }
+    else Result := False;
+  end
+  else if Ev = 'SelectedIndexChanged' then
+  begin
+    case K of
+      ckTreeView: Code := -451;
+      ckListView: Code := -101;
+      ckTabControl: Code := -551;
+    else
+      Result := False;
+    end;
+  end
+  else
+    Result := False;
+end;
+
+function EventSupported(const Backend: UnicodeString; K: TCompKind; const Ev: UnicodeString): Boolean;
+var
+  code: Integer;
+begin
+  if IsWin32Bk(BkOf(Backend)) then
+    Result := Win32Notify(K, Ev, code)
+  else
+    Result := True;
+end;
+
+{ 모델의 모든 핸들러 이름 (폼 이벤트 + 대표 + 추가, 중복 제거) }
+function AllHandlers(M: TFormModel): TWideArray;
+  procedure AddH(const H: UnicodeString);
+  var
+    i: Integer;
+  begin
+    if Trim(H) = '' then Exit;
+    for i := 0 to High(Result) do
+      if LowerCase(Result[i]) = LowerCase(Trim(H)) then Exit;
+    SetLength(Result, Length(Result) + 1);
+    Result[High(Result)] := Trim(H);
+  end;
+var
+  i, j: Integer;
+  evs: TWideArray;
+begin
+  SetLength(Result, 0);
+  evs := FormEventNames;
+  for j := 0 to High(evs) do
+    AddH(EventHandlerOf(M.FormEvents, evs[j]));
+  for i := 0 to M.Count - 1 do
+  begin
+    AddH(M.Comps[i].Handler);
+    evs := EventsForKind(M.Comps[i].Kind);
+    for j := 0 to High(evs) do
+      AddH(CompEventHandler(M.Comps[i], evs[j]));
+  end;
+end;
+
+function FontPt(const C: TComp): Integer;
+begin
+  if C.FontSize > 0 then Result := C.FontSize else Result := 9;
+end;
+
+function FontFace(const C: TComp): UnicodeString;
+begin
+  if Trim(C.FontName) <> '' then Result := Trim(C.FontName) else Result := 'Segoe UI';
+end;
+
+function HasFontProp(const C: TComp): Boolean;
+begin
+  Result := (C.FontSize > 0) or (Trim(C.FontName) <> '') or C.FontBold;
 end;
 
 procedure L(var S: UnicodeString; const Line: UnicodeString = '');
@@ -241,7 +415,7 @@ begin
     ckLabel:
       begin
         Result := Result + ' or SS_LEFT';
-        if C.Handler <> '' then Result := Result + ' or SS_NOTIFY';
+        if (C.Handler <> '') or (C.Events <> '') then Result := Result + ' or SS_NOTIFY';
       end;
     ckEdit: Result := Result + ' or WS_TABSTOP or ES_AUTOHSCROLL';
     ckMemo: Result := Result + ' or WS_TABSTOP or ES_MULTILINE or ES_AUTOVSCROLL or ES_WANTRETURN or WS_VSCROLL';
@@ -411,6 +585,8 @@ end;
 function BuddyStyleOf(M: TFormModel; I: Integer): UnicodeString;
 begin
   Result := 'WS_CHILD or WS_VISIBLE or WS_TABSTOP or ES_AUTOHSCROLL or 8192';   { ES_NUMBER }
+  if not M.Comps[I].TabStop then
+    Result := StringReplace(Result, ' or WS_TABSTOP', '', [rfReplaceAll]);
   if GroupFlag(M, I) then Result := Result + ' or WS_GROUP';
 end;
 
@@ -433,6 +609,27 @@ begin
   else
     Result := PasStyle(c);
   end;
+  { TextAlign / ReadOnly / TabStop }
+  if c.TextAlign = 1 then
+  begin
+    if c.Kind = ckLabel then Result := StringReplace(Result, 'SS_LEFT', '1', [])
+    else if c.Kind in [ckEdit, ckMemo, ckRichText] then Result := Result + ' or 2'        { ES_CENTER }
+    else if c.Kind in [ckButton, ckCheckBox, ckRadioButton] then Result := Result + ' or 768'; { BS_CENTER }
+  end
+  else if c.TextAlign = 2 then
+  begin
+    if c.Kind = ckLabel then Result := StringReplace(Result, 'SS_LEFT', '2', [])
+    else if c.Kind in [ckEdit, ckMemo, ckRichText] then Result := Result + ' or 1'        { ES_RIGHT }
+    else if c.Kind in [ckButton, ckCheckBox, ckRadioButton] then Result := Result + ' or 512'; { BS_RIGHT }
+  end;
+  if c.ReadOnly then
+  begin
+    if c.Kind in [ckEdit, ckMemo, ckRichText] then Result := Result + ' or 2048'          { ES_READONLY }
+    else if c.Kind = ckComboBox then
+      Result := StringReplace(Result, 'CBS_DROPDOWN', '3', []);                           { CBS_DROPDOWNLIST }
+  end;
+  if not c.TabStop then
+    Result := StringReplace(Result, ' or WS_TABSTOP', '', [rfReplaceAll]);
   if GroupFlag(M, I) then Result := Result + ' or WS_GROUP';
 end;
 
@@ -482,6 +679,8 @@ begin
         Add(1029, 1, v);                                   { TBM_SETPOS }
       end;
   end;
+  if (C.MaxLength > 0) and (C.Kind in [ckEdit, ckMemo, ckRichText]) then
+    Add(197, C.MaxLength, 0);                              { EM_LIMITTEXT }
 end;
 
 function NeedCC(M: TFormModel): Boolean;
@@ -509,7 +708,7 @@ var
 begin
   Result := False;
   for i := 0 to M.Count - 1 do
-    if M.Comps[i].FontSize > 0 then Exit(True);
+    if HasFontProp(M.Comps[i]) then Exit(True);
 end;
 
 function NeedRich(M: TFormModel): Boolean;
@@ -555,8 +754,9 @@ end;
 
 function PasHead(M: TFormModel): UnicodeString;
 var
-  s: UnicodeString;
-  i, id, h, k, j, mx: Integer;
+  s, hh: UnicodeString;
+  i, id, h, k, j, mx, code: Integer;
+  evs: TWideArray;
   c: TComp;
   ex: UnicodeString;
   libs, cols: TStrArr;
@@ -578,9 +778,9 @@ begin
       L(s, '  h' + M.Comps[i].Name + 'UpDown: HWND;   { NumericUpDown 업다운 (h' + M.Comps[i].Name + ' 은 버디 Edit) }');
   end;
   L(s);
-  for i := 0 to M.Count - 1 do
-    if M.Comps[i].Handler <> '' then
-      L(s, 'procedure ' + M.Comps[i].Handler + '(Sender: HWND); forward;');
+  cols := AllHandlers(M);
+  for i := 0 to High(cols) do
+    L(s, 'procedure ' + cols[i] + '(Sender: HWND); forward;');
   L(s);
   L(s, 'function GetCtlText(h: HWND): UnicodeString;');
   L(s, 'var');
@@ -670,11 +870,14 @@ begin
   end;
   if NeedFont(M) then
   begin
-    L(s, 'function MIDE_MakeFont(Pt: Integer): HFONT;');
+    L(s, 'function MIDE_MakeFont(Pt: Integer; Bold: Boolean; const Face: UnicodeString): HFONT;');
+    L(s, 'var');
+    L(s, '  w: Integer;');
     L(s, 'begin');
-    L(s, '  Result := CreateFontW(-MulDiv(Pt, 96, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0,');
+    L(s, '  if Bold then w := FW_BOLD else w := FW_NORMAL;');
+    L(s, '  Result := CreateFontW(-MulDiv(Pt, 96, 72), 0, 0, 0, w, 0, 0, 0,');
     L(s, '    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,');
-    L(s, '    DEFAULT_PITCH or FF_DONTCARE, ''Segoe UI'');');
+    L(s, '    DEFAULT_PITCH or FF_DONTCARE, PWideChar(Face));');
     L(s, 'end;');
     L(s);
   end;
@@ -731,10 +934,20 @@ begin
           else
             L(s, '  MIDE_AddTab(h' + c.Name + ', ' + IntToStr(j) + ', ' + PasStr(cols[j]) + ');');
       end;
+      if c.Kind in [ckListBox, ckComboBox] then
+      begin
+        cols := SplitItems(c.Items);
+        for j := 0 to High(cols) do
+          if c.Kind = ckListBox then
+            L(s, '  SendMessageW(h' + c.Name + ', 384, 0, LPARAM(PWideChar(' + PasStr(cols[j]) + ')));   { LB_ADDSTRING }')
+          else
+            L(s, '  SendMessageW(h' + c.Name + ', 323, 0, LPARAM(PWideChar(' + PasStr(cols[j]) + ')));   { CB_ADDSTRING }');
+      end;
     end;
     if id < 0 then L(s);
-    if c.FontSize > 0 then
-      L(s, '  SendMessageW(h' + c.Name + ', WM_SETFONT, WPARAM(MIDE_MakeFont(' + IntToStr(c.FontSize) + ')), 1);');
+    if HasFontProp(c) then
+      L(s, '  SendMessageW(h' + c.Name + ', WM_SETFONT, WPARAM(MIDE_MakeFont(' + IntToStr(FontPt(c)) + ', ' +
+        BoolToStr(c.FontBold, True) + ', ' + PasStr(FontFace(c)) + ')), 1);');
     if not c.Enabled then
     begin
       L(s, '  EnableWindow(h' + c.Name + ', False);');
@@ -752,9 +965,21 @@ begin
   L(s, 'begin');
   L(s, '  case Id of');
   for i := 0 to M.Count - 1 do
-    if M.Comps[i].Handler <> '' then
-      L(s, '    ID_' + M.Comps[i].Name + ': if Notify = ' + PasNotify(M.Comps[i].Kind) + ' then ' +
-        M.Comps[i].Handler + '(h' + M.Comps[i].Name + ');');
+  begin
+    evs := EventsForKind(M.Comps[i].Kind);
+    hh := '';
+    for j := 0 to High(evs) do
+      if (CompEventHandler(M.Comps[i], evs[j]) <> '') and Win32Notify(M.Comps[i].Kind, evs[j], code) then
+        hh := hh + '      if Notify = ' + IntToStr(code) + ' then ' +
+          CompEventHandler(M.Comps[i], evs[j]) + '(h' + M.Comps[i].Name + ');' + #10;
+    if hh <> '' then
+    begin
+      L(s, '    ID_' + M.Comps[i].Name + ':');
+      L(s, '      begin');
+      s := s + hh;
+      L(s, '      end;');
+    end;
+  end;
   L(s, '  else');
   L(s, '    ;');
   L(s, '  end;');
@@ -768,6 +993,8 @@ begin
   L(s, '      begin');
   L(s, '        hForm := Wnd;');
   L(s, '        CreateControls(Wnd);');
+  if EventHandlerOf(M.FormEvents, 'Load') <> '' then
+    L(s, '        ' + EventHandlerOf(M.FormEvents, 'Load') + '(Wnd);');
   L(s, '        Exit;');
   L(s, '      end;');
   L(s, '    WM_COMMAND:');
@@ -785,6 +1012,11 @@ begin
   L(s, '        DispatchCommand(GetDlgCtrlID(HWND(LP)), 1000);');
   L(s, '        Exit;');
   L(s, '      end;');
+  if EventHandlerOf(M.FormEvents, 'Closing') <> '' then
+  begin
+    L(s, '    WM_CLOSE:');
+    L(s, '      ' + EventHandlerOf(M.FormEvents, 'Closing') + '(Wnd);');
+  end;
   L(s, '    WM_DESTROY:');
   L(s, '      begin');
   L(s, '        PostQuitMessage(0);');
@@ -859,12 +1091,11 @@ begin
   L(s);
   L(s, '{ ===== 이벤트 핸들러 / 사용자 코드 ===== }');
   L(s);
-  for i := 0 to M.Count - 1 do
-    if M.Comps[i].Handler <> '' then
-    begin
-      s := s + PasStub(M.Comps[i].Handler);
-      L(s);
-    end;
+  for i := 0 to High(AllHandlers(M)) do
+  begin
+    s := s + PasStub(AllHandlers(M)[i]);
+    L(s);
+  end;
   L(s, '{ ' + TOK_TB + ' }');
   L(s, 'begin');
   L(s, '  RunForm;');
@@ -880,7 +1111,8 @@ var
   s: UnicodeString;
   i, j, mx: Integer;
   c: TComp;
-  cmd, ln, g: UnicodeString;
+  cmd, ln, g, hh, seq: UnicodeString;
+  evs: TWideArray;
   cols: TStrArr;
   p: Integer;
 begin
@@ -1044,12 +1276,112 @@ begin
     end;
     L(s, c.Name + '.place(x=' + IntToStr(c.Left) + ', y=' + IntToStr(c.Top) + ', width=' +
       IntToStr(c.Width) + ', height=' + IntToStr(c.Height) + ')');
-    if c.FontSize > 0 then
+    if c.Kind in [ckListBox, ckComboBox] then
+    begin
+      cols := SplitItems(c.Items);
+      if c.Kind = ckListBox then
+        for j := 0 to High(cols) do
+          L(s, c.Name + '.insert(''end'', ' + PyStr(cols[j]) + ')')
+      else if Length(cols) > 0 then
+      begin
+        ln := '';
+        for j := 0 to High(cols) do
+          ln := ln + PyStr(cols[j]) + ', ';
+        L(s, c.Name + '.config(values=(' + ln + '))');
+      end;
+    end;
+    if NormalizeColor(c.ForeColor) <> '' then
     begin
       L(s, 'try:');
-      L(s, '    ' + c.Name + '.config(font=(''Segoe UI'', ' + IntToStr(c.FontSize) + '))');
+      L(s, '    ' + c.Name + '.config(fg=' + PyStr(NormalizeColor(c.ForeColor)) + ')');
       L(s, 'except Exception:');
       L(s, '    pass');
+    end;
+    if NormalizeColor(c.BackColor) <> '' then
+    begin
+      L(s, 'try:');
+      L(s, '    ' + c.Name + '.config(bg=' + PyStr(NormalizeColor(c.BackColor)) + ')');
+      L(s, 'except Exception:');
+      L(s, '    pass');
+    end;
+    if HasFontProp(c) then
+    begin
+      L(s, 'try:');
+      if c.FontBold then
+        L(s, '    ' + c.Name + '.config(font=(' + PyStr(FontFace(c)) + ', ' + IntToStr(FontPt(c)) + ', ''bold''))')
+      else
+        L(s, '    ' + c.Name + '.config(font=(' + PyStr(FontFace(c)) + ', ' + IntToStr(FontPt(c)) + '))');
+      L(s, 'except Exception:');
+      L(s, '    pass');
+    end;
+    if PropSupported(M.Backend, c.Kind, 'TextAlign') and (c.TextAlign <> 0) then
+    begin
+      L(s, 'try:');
+      if c.Kind in [ckEdit, ckNumeric] then
+      begin
+        if c.TextAlign = 1 then L(s, '    ' + c.Name + '.config(justify=''center'')')
+        else L(s, '    ' + c.Name + '.config(justify=''right'')');
+      end
+      else if c.TextAlign = 1 then L(s, '    ' + c.Name + '.config(anchor=''center'')')
+      else L(s, '    ' + c.Name + '.config(anchor=''e'')');
+      L(s, 'except Exception:');
+      L(s, '    pass');
+    end;
+    if c.ReadOnly and (c.Kind in [ckEdit, ckMemo, ckRichText, ckComboBox, ckNumeric]) then
+    begin
+      L(s, 'try:');
+      if c.Kind in [ckMemo, ckRichText] then
+        L(s, '    ' + c.Name + '.config(state=''disabled'')')
+      else
+        L(s, '    ' + c.Name + '.config(state=''readonly'')');
+      L(s, 'except Exception:');
+      L(s, '    pass');
+    end;
+    if (c.MaxLength > 0) and (c.Kind = ckEdit) then
+      L(s, c.Name + '.config(validate=''key'', validatecommand=(root.register(lambda p: len(p) <= ' +
+        IntToStr(c.MaxLength) + '), ''%P''))');
+    if not c.TabStop then
+    begin
+      L(s, 'try:');
+      L(s, '    ' + c.Name + '.config(takefocus=0)');
+      L(s, 'except Exception:');
+      L(s, '    pass');
+    end;
+    { 추가 이벤트 연결 (대표 이벤트는 위에서 이미 연결됨) }
+    evs := EventsForKind(c.Kind);
+    for j := 0 to High(evs) do
+    begin
+      hh := CompEventHandler(c, evs[j]);
+      if (hh = '') or (evs[j] = KindPrimaryEvent(c.Kind)) then Continue;
+      seq := '';
+      if evs[j] = 'Click' then seq := '<Button-1>'
+      else if evs[j] = 'DoubleClick' then seq := '<Double-Button-1>'
+      else if evs[j] = 'TextChanged' then seq := '<KeyRelease>'
+      else if evs[j] = 'KeyDown' then seq := '<KeyPress>'
+      else if evs[j] = 'KeyPress' then seq := '<Key>'
+      else if evs[j] = 'MouseEnter' then seq := '<Enter>'
+      else if evs[j] = 'MouseLeave' then seq := '<Leave>'
+      else if evs[j] = 'GotFocus' then seq := '<FocusIn>'
+      else if evs[j] = 'LostFocus' then seq := '<FocusOut>'
+      else if evs[j] = 'SelectedIndexChanged' then
+      begin
+        case c.Kind of
+          ckListBox: seq := '<<ListboxSelect>>';
+          ckComboBox: seq := '<<ComboboxSelected>>';
+          ckTreeView, ckListView: seq := '<<TreeviewSelect>>';
+          ckTabControl: seq := '<<NotebookTabChanged>>';
+        end;
+      end;
+      if seq <> '' then
+        L(s, c.Name + '.bind(' + PyStr(seq) + ', lambda e: ' + hh + '())')
+      else if (evs[j] = 'CheckedChanged') or (evs[j] = 'ValueChanged') then
+        L(s, 'try:');
+      if (seq = '') and ((evs[j] = 'CheckedChanged') or (evs[j] = 'ValueChanged')) then
+      begin
+        L(s, '    ' + c.Name + '.config(command=lambda: ' + hh + '())');
+        L(s, 'except Exception:');
+        L(s, '    pass');
+      end;
     end;
     if not c.Enabled then
     begin
@@ -1061,6 +1393,11 @@ begin
     if not c.Visible then
       L(s, c.Name + '.place_forget()');
   end;
+  if EventHandlerOf(M.FormEvents, 'Load') <> '' then
+    L(s, 'root.after(0, lambda: ' + EventHandlerOf(M.FormEvents, 'Load') + '())');
+  if EventHandlerOf(M.FormEvents, 'Closing') <> '' then
+    L(s, 'root.protocol(''WM_DELETE_WINDOW'', lambda: (' + EventHandlerOf(M.FormEvents, 'Closing') +
+      '(), root.destroy()))');
   L(s, '# ' + TOK_HE);
   Result := s;
 end;
@@ -1090,12 +1427,11 @@ begin
   L(s);
   L(s, '# ===== 이벤트 핸들러 / 사용자 코드 =====');
   L(s);
-  for i := 0 to M.Count - 1 do
-    if M.Comps[i].Handler <> '' then
-    begin
-      s := s + PyStub(M.Comps[i].Handler);
-      L(s);
-    end;
+  for i := 0 to High(AllHandlers(M)) do
+  begin
+    s := s + PyStub(AllHandlers(M)[i]);
+    L(s);
+  end;
   L(s, '# ' + TOK_TB);
   L(s, 'root.mainloop()');
   L(s, '# MIDE:TAIL:END');
@@ -1180,8 +1516,9 @@ const
 
 function FbHead(M: TFormModel): UnicodeString;
 var
-  s: UnicodeString;
-  i, k, j, mx: Integer;
+  s, hh: UnicodeString;
+  i, k, j, mx, code: Integer;
+  evs: TWideArray;
   c: TComp;
   libs, cols: TStrArr;
   im: TInitMsgs;
@@ -1200,9 +1537,9 @@ begin
   end;
   L(s, 'dim shared MIDE_ClassName as wstring * 64 = "' + M.Name + 'Class"');
   L(s);
-  for i := 0 to M.Count - 1 do
-    if M.Comps[i].Handler <> '' then
-      L(s, 'declare sub ' + M.Comps[i].Handler + '(byval sender as HWND)');
+  cols := AllHandlers(M);
+  for i := 0 to High(cols) do
+    L(s, 'declare sub ' + cols[i] + '(byval sender as HWND)');
   L(s);
   L(s, 'function GetCtlText(byval h as HWND) as string');
   L(s, '    dim buf as zstring * 4096');
@@ -1287,10 +1624,12 @@ begin
   end;
   if NeedFont(M) then
   begin
-    L(s, 'function MIDE_MakeFont(byval pt as long) as HFONT');
-    L(s, '    return CreateFontW(-(pt * 96 \ 72), 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, _');
+    L(s, 'function MIDE_MakeFont(byval pt as long, byval bold as long, byval face as wstring ptr) as HFONT');
+    L(s, '    dim w as long = FW_NORMAL');
+    L(s, '    if bold then w = FW_BOLD');
+    L(s, '    return CreateFontW(-(pt * 96 \ 72), 0, 0, 0, w, 0, 0, 0, DEFAULT_CHARSET, _');
     L(s, '        OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, DEFAULT_PITCH or FF_DONTCARE, _');
-    L(s, '        wstr("Segoe UI"))');
+    L(s, '        face)');
     L(s, 'end function');
     L(s);
   end;
@@ -1340,9 +1679,19 @@ begin
           else
             L(s, '    MIDE_AddTab(h' + c.Name + ', ' + IntToStr(j) + ', ' + FbStr(cols[j]) + ')');
       end;
+      if c.Kind in [ckListBox, ckComboBox] then
+      begin
+        cols := SplitItems(c.Items);
+        for j := 0 to High(cols) do
+          if c.Kind = ckListBox then
+            L(s, '    SendMessageW(h' + c.Name + ', 384, 0, cast(LPARAM, ' + FbStr(cols[j]) + '))')
+          else
+            L(s, '    SendMessageW(h' + c.Name + ', 323, 0, cast(LPARAM, ' + FbStr(cols[j]) + '))');
+      end;
     end;
-    if c.FontSize > 0 then
-      L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, cast(WPARAM, MIDE_MakeFont(' + IntToStr(c.FontSize) + ')), 1)');
+    if HasFontProp(c) then
+      L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, cast(WPARAM, MIDE_MakeFont(' + IntToStr(FontPt(c)) +
+        ', ' + IntToStr(Ord(c.FontBold)) + ', ' + FbStr(FontFace(c)) + ')), 1)');
     if not c.Enabled then
     begin
       L(s, '    EnableWindow(h' + c.Name + ', FALSE)');
@@ -1359,12 +1708,19 @@ begin
   L(s, 'sub DispatchCommand(byval id as integer, byval notify as integer)');
   L(s, '    select case id');
   for i := 0 to M.Count - 1 do
-    if M.Comps[i].Handler <> '' then
+  begin
+    evs := EventsForKind(M.Comps[i].Kind);
+    hh := '';
+    for j := 0 to High(evs) do
+      if (CompEventHandler(M.Comps[i], evs[j]) <> '') and Win32Notify(M.Comps[i].Kind, evs[j], code) then
+        hh := hh + '        if notify = ' + IntToStr(code) + ' then ' +
+          CompEventHandler(M.Comps[i], evs[j]) + '(h' + M.Comps[i].Name + ')' + #10;
+    if hh <> '' then
     begin
       L(s, '    case ID_' + M.Comps[i].Name);
-      L(s, '        if notify = ' + PasNotify(M.Comps[i].Kind) + ' then ' + M.Comps[i].Handler + '(h' +
-        M.Comps[i].Name + ')');
+      s := s + hh;
     end;
+  end;
   L(s, '    case else');
   L(s, '    end select');
   L(s, 'end sub');
@@ -1374,6 +1730,8 @@ begin
   L(s, '    case WM_CREATE');
   L(s, '        hForm = hwnd');
   L(s, '        CreateControls(hwnd)');
+  if EventHandlerOf(M.FormEvents, 'Load') <> '' then
+    L(s, '        ' + EventHandlerOf(M.FormEvents, 'Load') + '(hwnd)');
   L(s, '        return 0');
   L(s, '    case WM_COMMAND');
   L(s, '        DispatchCommand(loword(wParam), hiword(wParam))');
@@ -1385,6 +1743,11 @@ begin
   L(s, '    case WM_HSCROLL');
   L(s, '        DispatchCommand(GetDlgCtrlID(cast(HWND, lParam)), 1000)');
   L(s, '        return 0');
+  if EventHandlerOf(M.FormEvents, 'Closing') <> '' then
+  begin
+    L(s, '    case WM_CLOSE');
+    L(s, '        ' + EventHandlerOf(M.FormEvents, 'Closing') + '(hwnd)');
+  end;
   L(s, '    case WM_DESTROY');
   L(s, '        PostQuitMessage(0)');
   L(s, '        return 0');
@@ -1455,8 +1818,9 @@ end;
 
 function CHead(M: TFormModel): UnicodeString;
 var
-  s: UnicodeString;
-  i, k, j, mx: Integer;
+  s, hh: UnicodeString;
+  i, k, j, mx, code: Integer;
+  evs: TWideArray;
   c: TComp;
   libs, cols: TStrArr;
   im: TInitMsgs;
@@ -1475,9 +1839,9 @@ begin
       L(s, 'static HWND h' + M.Comps[i].Name + 'UpDown;');
   end;
   L(s);
-  for i := 0 to M.Count - 1 do
-    if M.Comps[i].Handler <> '' then
-      L(s, 'static void ' + M.Comps[i].Handler + '(HWND sender);');
+  cols := AllHandlers(M);
+  for i := 0 to High(cols) do
+    L(s, 'static void ' + cols[i] + '(HWND sender);');
   L(s);
   L(s, 'static void GetCtlText(HWND h, wchar_t *buf, int n)');
   L(s, '{');
@@ -1553,11 +1917,11 @@ begin
   end;
   if NeedFont(M) then
   begin
-    L(s, 'static HFONT MIDE_MakeFont(int pt)');
+    L(s, 'static HFONT MIDE_MakeFont(int pt, int bold, const wchar_t *face)');
     L(s, '{');
-    L(s, '    return CreateFontW(-MulDiv(pt, 96, 72), 0, 0, 0, FW_NORMAL, 0, 0, 0,');
+    L(s, '    return CreateFontW(-MulDiv(pt, 96, 72), 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, 0, 0, 0,');
     L(s, '        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY,');
-    L(s, '        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");');
+    L(s, '        DEFAULT_PITCH | FF_DONTCARE, face);');
     L(s, '}');
     L(s);
   end;
@@ -1613,9 +1977,19 @@ begin
           else
             L(s, '    MIDE_AddTab(h' + c.Name + ', ' + IntToStr(j) + ', ' + CWide(cols[j]) + ');');
       end;
+      if c.Kind in [ckListBox, ckComboBox] then
+      begin
+        cols := SplitItems(c.Items);
+        for j := 0 to High(cols) do
+          if c.Kind = ckListBox then
+            L(s, '    SendMessageW(h' + c.Name + ', 384, 0, (LPARAM)' + CWide(cols[j]) + ');')
+          else
+            L(s, '    SendMessageW(h' + c.Name + ', 323, 0, (LPARAM)' + CWide(cols[j]) + ');');
+      end;
     end;
-    if c.FontSize > 0 then
-      L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, (WPARAM)MIDE_MakeFont(' + IntToStr(c.FontSize) + '), 1);');
+    if HasFontProp(c) then
+      L(s, '    SendMessageW(h' + c.Name + ', WM_SETFONT, (WPARAM)MIDE_MakeFont(' + IntToStr(FontPt(c)) +
+        ', ' + IntToStr(Ord(c.FontBold)) + ', ' + CWide(FontFace(c)) + '), 1);');
     if not c.Enabled then
     begin
       L(s, '    EnableWindow(h' + c.Name + ', FALSE);');
@@ -1633,13 +2007,20 @@ begin
   L(s, '{');
   L(s, '    switch (id) {');
   for i := 0 to M.Count - 1 do
-    if M.Comps[i].Handler <> '' then
+  begin
+    evs := EventsForKind(M.Comps[i].Kind);
+    hh := '';
+    for j := 0 to High(evs) do
+      if (CompEventHandler(M.Comps[i], evs[j]) <> '') and Win32Notify(M.Comps[i].Kind, evs[j], code) then
+        hh := hh + '        if (notify == ' + IntToStr(code) + ') ' +
+          CompEventHandler(M.Comps[i], evs[j]) + '(h' + M.Comps[i].Name + ');' + #10;
+    if hh <> '' then
     begin
       L(s, '    case ID_' + M.Comps[i].Name + ':');
-      L(s, '        if (notify == ' + PasNotify(M.Comps[i].Kind) + ') ' + M.Comps[i].Handler + '(h' +
-        M.Comps[i].Name + ');');
+      s := s + hh;
       L(s, '        break;');
     end;
+  end;
   L(s, '    default:');
   L(s, '        break;');
   L(s, '    }');
@@ -1651,6 +2032,8 @@ begin
   L(s, '    case WM_CREATE:');
   L(s, '        hForm = hwnd;');
   L(s, '        CreateControls(hwnd);');
+  if EventHandlerOf(M.FormEvents, 'Load') <> '' then
+    L(s, '        ' + EventHandlerOf(M.FormEvents, 'Load') + '(hwnd);');
   L(s, '        return 0;');
   L(s, '    case WM_COMMAND:');
   L(s, '        DispatchCommand(LOWORD(wp), HIWORD(wp));');
@@ -1661,6 +2044,12 @@ begin
   L(s, '    case WM_HSCROLL:');
   L(s, '        DispatchCommand(GetDlgCtrlID((HWND)lp), 1000);');
   L(s, '        return 0;');
+  if EventHandlerOf(M.FormEvents, 'Closing') <> '' then
+  begin
+    L(s, '    case WM_CLOSE:');
+    L(s, '        ' + EventHandlerOf(M.FormEvents, 'Closing') + '(hwnd);');
+    L(s, '        break;');
+  end;
   L(s, '    case WM_DESTROY:');
   L(s, '        PostQuitMessage(0);');
   L(s, '        return 0;');
@@ -2067,8 +2456,9 @@ end;
 
 function F90Tail(M: TFormModel): UnicodeString;
 var
-  s, exs, sty: UnicodeString;
-  i, k, j, ci, ei, mx: Integer;
+  s, exs, sty, hh: UnicodeString;
+  i, k, j, ci, ei, mx, code, wt: Integer;
+  evs: TWideArray;
   c: TComp;
   clsList, libs, cols: TStrArr;
   im: TInitMsgs;
@@ -2100,8 +2490,9 @@ begin
   for k := 0 to High(libs) do
     s := s + F90Arr('lib_' + IntToStr(k), libs[k]);
   if NeedRich(M) then s := s + F90Arr('lib_RICHEDIT', 'riched20.dll');
-  if NeedFont(M) then
-    s := s + F90Arr('font_face', 'Segoe UI');
+  for i := 0 to M.Count - 1 do
+    if HasFontProp(M.Comps[i]) then
+      s := s + F90Arr('font_' + M.Comps[i].Name, FontFace(M.Comps[i]));
   s := s + F90Arr('cls_FORM', M.Name + 'Class');
   s := s + F90Arr('cap_FORM', M.Caption);
   for i := 0 to M.Count - 1 do
@@ -2115,6 +2506,12 @@ begin
           s := s + F90Arr('col_' + M.Comps[i].Name + '_' + IntToStr(j + 1), cols[j])
         else
           s := s + F90Arr('tab_' + M.Comps[i].Name + '_' + IntToStr(j + 1), cols[j]);
+    end;
+    if M.Comps[i].Kind in [ckListBox, ckComboBox] then
+    begin
+      cols := SplitItems(M.Comps[i].Items);
+      for j := 0 to High(cols) do
+        s := s + F90Arr('item_' + M.Comps[i].Name + '_' + IntToStr(j + 1), cols[j]);
     end;
   end;
   L(s);
@@ -2180,12 +2577,27 @@ begin
             L(s, '    call MIDE_AddTab(h' + c.Name + ', ' + IntToStr(j) + '_c_int, c_loc(tab_' +
               c.Name + '_' + IntToStr(j + 1) + '))');
       end;
+      if c.Kind in [ckListBox, ckComboBox] then
+      begin
+        cols := SplitItems(c.Items);
+        for j := 0 to High(cols) do
+          if c.Kind = ckListBox then
+            L(s, '    r = SendMessageW(h' + c.Name + ', 384_c_int, 0_c_intptr_t, transfer(c_loc(item_' +
+              c.Name + '_' + IntToStr(j + 1) + '), 0_c_intptr_t))')
+          else
+            L(s, '    r = SendMessageW(h' + c.Name + ', 323_c_int, 0_c_intptr_t, transfer(c_loc(item_' +
+              c.Name + '_' + IntToStr(j + 1) + '), 0_c_intptr_t))');
+      end;
     end;
-    if c.FontSize > 0 then
+    if HasFontProp(c) then
+    begin
+      if c.FontBold then wt := 700 else wt := 400;
       L(s, '    r = SendMessageW(h' + c.Name + ', WM_SETFONT, transfer(CreateFontA(' +
-        IntToStr(-(c.FontSize * 96 div 72)) + '_c_int, 0_c_int, 0_c_int, 0_c_int, 400_c_int, 0_c_int, 0_c_int, &');
-    if c.FontSize > 0 then
-      L(s, '      0_c_int, 1_c_int, 0_c_int, 0_c_int, 0_c_int, 0_c_int, c_loc(font_face)), 0_c_intptr_t), 1_c_intptr_t)');
+        IntToStr(-(FontPt(c) * 96 div 72)) + '_c_int, 0_c_int, 0_c_int, 0_c_int, ' + IntToStr(wt) +
+        '_c_int, 0_c_int, 0_c_int, &');
+      L(s, '      0_c_int, 1_c_int, 0_c_int, 0_c_int, 0_c_int, 0_c_int, c_loc(font_' + c.Name +
+        ')), 0_c_intptr_t), 1_c_intptr_t)');
+    end;
     if not c.Enabled then
     begin
       L(s, '    r = EnableWindow(h' + c.Name + ', 0_c_int)');
@@ -2203,11 +2615,19 @@ begin
   L(s, '    integer(c_int), intent(in) :: id, nt');
   L(s, '    select case (id)');
   for i := 0 to M.Count - 1 do
-    if M.Comps[i].Handler <> '' then
+  begin
+    evs := EventsForKind(M.Comps[i].Kind);
+    hh := '';
+    for j := 0 to High(evs) do
+      if (CompEventHandler(M.Comps[i], evs[j]) <> '') and Win32Notify(M.Comps[i].Kind, evs[j], code) then
+        hh := hh + '      if (nt == ' + IntToStr(code) + ') call ' +
+          CompEventHandler(M.Comps[i], evs[j]) + '()' + #10;
+    if hh <> '' then
     begin
       L(s, '    case (ID_' + M.Comps[i].Name + ')');
-      L(s, '      if (nt == ' + IntToStr(NumNotify(M.Comps[i].Kind)) + ') call ' + M.Comps[i].Handler + '()');
+      s := s + hh;
     end;
+  end;
   L(s, '    case default');
   L(s, '      continue');
   L(s, '    end select');
@@ -2226,6 +2646,8 @@ begin
   L(s, '    case (WM_CREATE)');
   L(s, '      hForm = hwnd');
   L(s, '      call CreateControls(hwnd)');
+  if EventHandlerOf(M.FormEvents, 'Load') <> '' then
+    L(s, '      call ' + EventHandlerOf(M.FormEvents, 'Load') + '()');
   L(s, '      return');
   L(s, '    case (WM_COMMAND)');
   L(s, '      id = int(iand(wp, 65535_c_intptr_t), c_int)');
@@ -2239,6 +2661,11 @@ begin
   L(s, '    case (WM_HSCROLL)');
   L(s, '      call DispatchCommand(GetDlgCtrlID(transfer(lp, c_null_ptr)), 1000_c_int)');
   L(s, '      return');
+  if EventHandlerOf(M.FormEvents, 'Closing') <> '' then
+  begin
+    L(s, '    case (16)');   { WM_CLOSE }
+    L(s, '      call ' + EventHandlerOf(M.FormEvents, 'Closing') + '()');
+  end;
   L(s, '    case (WM_DESTROY)');
   L(s, '      call PostQuitMessage(0_c_int)');
   L(s, '      return');
@@ -2334,9 +2761,10 @@ end;
 function JavaHead(M: TFormModel): UnicodeString;
 var
   s: UnicodeString;
-  i, j, mx: Integer;
+  i, j, mx, r, g, b: Integer;
   c: TComp;
-  n, h, ln: UnicodeString;
+  n, h, ln, hh: UnicodeString;
+  evs: TWideArray;
   cols: TStrArr;
   adds: array of UnicodeString;
   procedure PushAdd(const E: UnicodeString);
@@ -2421,6 +2849,24 @@ begin
   L(s, '            public void removeUpdate(DocumentEvent e) { r.run(); }');
   L(s, '            public void changedUpdate(DocumentEvent e) { r.run(); }');
   L(s, '        };');
+  L(s, '    }');
+  L(s);
+  L(s, '    private static void mideLimit(javax.swing.text.JTextComponent tc, final int max) {');
+  L(s, '        ((javax.swing.text.AbstractDocument) tc.getDocument()).setDocumentFilter(');
+  L(s, '            new javax.swing.text.DocumentFilter() {');
+  L(s, '                public void insertString(FilterBypass fb, int off, String str,');
+  L(s, '                        javax.swing.text.AttributeSet a)');
+  L(s, '                        throws javax.swing.text.BadLocationException {');
+  L(s, '                    if (str == null || fb.getDocument().getLength() + str.length() <= max)');
+  L(s, '                        super.insertString(fb, off, str, a);');
+  L(s, '                }');
+  L(s, '                public void replace(FilterBypass fb, int off, int len, String str,');
+  L(s, '                        javax.swing.text.AttributeSet a)');
+  L(s, '                        throws javax.swing.text.BadLocationException {');
+  L(s, '                    if (str == null || fb.getDocument().getLength() - len + str.length() <= max)');
+  L(s, '                        super.replace(fb, off, len, str, a);');
+  L(s, '                }');
+  L(s, '            });');
   L(s, '    }');
   L(s);
   L(s, '    public ' + M.Name + '() {');
@@ -2632,9 +3078,91 @@ begin
           PushAdd(n);
         end;
     end;
-    if c.FontSize > 0 then
-      L(s, '        try { ' + n + '.setFont(' + n + '.getFont().deriveFont(' + IntToStr(c.FontSize) +
-        '.0f)); } catch (Exception ex) { }');
+    if c.Kind in [ckListBox, ckComboBox] then
+    begin
+      cols := SplitItems(c.Items);
+      for j := 0 to High(cols) do
+        if c.Kind = ckListBox then
+          L(s, '        ((DefaultListModel<String>) ' + n + '.getModel()).addElement(' + JStr(cols[j]) + ');')
+        else
+          L(s, '        ' + n + '.addItem(' + JStr(cols[j]) + ');');
+      if (c.Kind = ckComboBox) and (c.Caption <> '') then
+        L(s, '        ' + n + '.setSelectedItem(' + JStr(c.Caption) + ');');
+    end;
+    if ColorRGB(c.ForeColor, r, g, b) then
+      L(s, '        ' + n + '.setForeground(new Color(' + IntToStr(r) + ', ' + IntToStr(g) + ', ' + IntToStr(b) + '));');
+    if ColorRGB(c.BackColor, r, g, b) then
+    begin
+      L(s, '        ' + n + '.setBackground(new Color(' + IntToStr(r) + ', ' + IntToStr(g) + ', ' + IntToStr(b) + '));');
+      if c.Kind = ckLabel then L(s, '        ' + n + '.setOpaque(true);');
+    end;
+    if HasFontProp(c) then
+    begin
+      if c.FontBold then hh := 'Font.BOLD' else hh := 'Font.PLAIN';
+      L(s, '        try { ' + n + '.setFont(new Font(' + JStr(FontFace(c)) + ', ' + hh + ', ' +
+        IntToStr(FontPt(c)) + ')); } catch (Exception ex) { }');
+    end;
+    if PropSupported(M.Backend, c.Kind, 'TextAlign') and (c.TextAlign <> 0) and
+      (c.Kind in [ckButton, ckLabel, ckEdit, ckCheckBox, ckRadioButton]) then
+    begin
+      if c.TextAlign = 1 then hh := 'SwingConstants.CENTER' else hh := 'SwingConstants.RIGHT';
+      L(s, '        ' + n + '.setHorizontalAlignment(' + hh + ');');
+    end;
+    if c.ReadOnly and (c.Kind in [ckEdit, ckMemo, ckRichText, ckComboBox]) then
+      L(s, '        ' + n + '.setEditable(false);');
+    if (c.MaxLength > 0) and (c.Kind in [ckEdit, ckMemo, ckRichText]) then
+      L(s, '        mideLimit(' + n + ', ' + IntToStr(c.MaxLength) + ');');
+    if not c.TabStop then
+      L(s, '        ' + n + '.setFocusable(false);');
+    { 추가 이벤트 연결 }
+    evs := EventsForKind(c.Kind);
+    for j := 0 to High(evs) do
+    begin
+      hh := CompEventHandler(c, evs[j]);
+      if (hh = '') or (evs[j] = KindPrimaryEvent(c.Kind)) then Continue;
+      if evs[j] = 'Click' then
+        L(s, '        ' + n + '.addMouseListener(new MouseAdapter() { public void mouseClicked(MouseEvent e) { if (e.getClickCount() == 1) ' + hh + '(); } });')
+      else if evs[j] = 'DoubleClick' then
+        L(s, '        ' + n + '.addMouseListener(new MouseAdapter() { public void mouseClicked(MouseEvent e) { if (e.getClickCount() == 2) ' + hh + '(); } });')
+      else if evs[j] = 'MouseEnter' then
+        L(s, '        ' + n + '.addMouseListener(new MouseAdapter() { public void mouseEntered(MouseEvent e) { ' + hh + '(); } });')
+      else if evs[j] = 'MouseLeave' then
+        L(s, '        ' + n + '.addMouseListener(new MouseAdapter() { public void mouseExited(MouseEvent e) { ' + hh + '(); } });')
+      else if evs[j] = 'KeyDown' then
+        L(s, '        ' + n + '.addKeyListener(new KeyAdapter() { public void keyPressed(KeyEvent e) { ' + hh + '(); } });')
+      else if evs[j] = 'KeyPress' then
+        L(s, '        ' + n + '.addKeyListener(new KeyAdapter() { public void keyTyped(KeyEvent e) { ' + hh + '(); } });')
+      else if evs[j] = 'GotFocus' then
+        L(s, '        ' + n + '.addFocusListener(new FocusAdapter() { public void focusGained(FocusEvent e) { ' + hh + '(); } });')
+      else if evs[j] = 'LostFocus' then
+        L(s, '        ' + n + '.addFocusListener(new FocusAdapter() { public void focusLost(FocusEvent e) { ' + hh + '(); } });')
+      else if evs[j] = 'TextChanged' then
+      begin
+        if c.Kind in [ckEdit, ckMemo, ckRichText] then
+          L(s, '        ' + n + '.getDocument().addDocumentListener(changeListener(' + Run(hh) + '));')
+        else if c.Kind = ckComboBox then
+          L(s, '        ' + n + '.addActionListener(' + Act(hh) + ');');
+      end
+      else if evs[j] = 'SelectedIndexChanged' then
+      begin
+        case c.Kind of
+          ckListBox:
+            L(s, '        ' + n + '.addListSelectionListener(new ListSelectionListener() { public void valueChanged(ListSelectionEvent e) { if (!e.getValueIsAdjusting()) ' + hh + '(); } });');
+          ckListView:
+            L(s, '        ' + n + '.getSelectionModel().addListSelectionListener(new ListSelectionListener() { public void valueChanged(ListSelectionEvent e) { if (!e.getValueIsAdjusting()) ' + hh + '(); } });');
+          ckComboBox:
+            L(s, '        ' + n + '.addActionListener(' + Act(hh) + ');');
+          ckTreeView:
+            L(s, '        ' + n + '.addTreeSelectionListener(new TreeSelectionListener() { public void valueChanged(TreeSelectionEvent e) { ' + hh + '(); } });');
+          ckTabControl:
+            L(s, '        ' + n + '.addChangeListener(new ChangeListener() { public void stateChanged(ChangeEvent e) { ' + hh + '(); } });');
+        end;
+      end
+      else if evs[j] = 'ValueChanged' then
+        L(s, '        ' + n + '.addChangeListener(new ChangeListener() { public void stateChanged(ChangeEvent e) { ' + hh + '(); } });')
+      else if evs[j] = 'CheckedChanged' then
+        L(s, '        ' + n + '.addActionListener(' + Act(hh) + ');');
+    end;
     if not c.Enabled then
     begin
       L(s, '        ' + n + '.setEnabled(false);');
@@ -2654,6 +3182,15 @@ begin
   for i := High(adds) downto 0 do
     L(s, '        add(' + adds[i] + ');');
   L(s);
+  if (EventHandlerOf(M.FormEvents, 'Load') <> '') or (EventHandlerOf(M.FormEvents, 'Closing') <> '') then
+  begin
+    L(s, '        addWindowListener(new WindowAdapter() {');
+    if EventHandlerOf(M.FormEvents, 'Load') <> '' then
+      L(s, '            public void windowOpened(WindowEvent e) { ' + EventHandlerOf(M.FormEvents, 'Load') + '(); }');
+    if EventHandlerOf(M.FormEvents, 'Closing') <> '' then
+      L(s, '            public void windowClosing(WindowEvent e) { ' + EventHandlerOf(M.FormEvents, 'Closing') + '(); }');
+    L(s, '        });');
+  end;
   L(s, '        pack();');
   L(s, '        setLocationRelativeTo(null);');
   L(s, '    }');
@@ -2747,6 +3284,18 @@ begin
   else
     Result := 'Click';
   end;
+end;
+
+{ 표준 이벤트 이름 -> WinForms 이벤트 이름 }
+function NetEventName(K: TCompKind; const Ev: UnicodeString): UnicodeString;
+begin
+  if Ev = KindPrimaryEvent(K) then Exit(NetEvent(K));
+  if Ev = 'GotFocus' then Result := 'Enter'
+  else if Ev = 'LostFocus' then Result := 'Leave'
+  else if (Ev = 'SelectedIndexChanged') and (K = ckTreeView) then Result := 'AfterSelect'
+  else if (Ev = 'SelectedIndexChanged') and (K = ckDataGridView) then Result := 'SelectionChanged'
+  else if (Ev = 'CheckedChanged') and (K = ckCheckedListBox) then Result := 'ItemCheck'
+  else Result := Ev;
 end;
 
 { 틀(GroupBox/Panel) 안에 완전히 들어오는 컴포넌트는 그 틀의 자식으로 만든다 (가장 작은 틀 우선) }
@@ -2847,8 +3396,9 @@ end;
 
 function NetHead(M: TFormModel; VB: Boolean): UnicodeString;
 var
-  s, n, par, bs, rf: UnicodeString;
-  i, j, p, ox, oy: Integer;
+  s, n, par, bs, rf, hh: UnicodeString;
+  i, j, p, ox, oy, r, g, b: Integer;
+  evs: TWideArray;
   c: TComp;
   cols: TStrArr;
   cmt: UnicodeString;
@@ -3010,17 +3560,54 @@ begin
       ckMonthCalendar:
         St(n + '.MaxSelectionCount = 1');
     end;
-    if c.FontSize > 0 then
+    if c.Kind in [ckListBox, ckComboBox, ckCheckedListBox] then
     begin
-      if VB then St(n + '.Font = New Font(Me.Font.FontFamily, ' + IntToStr(c.FontSize) + '.0F)')
-      else St(n + '.Font = new Font(Font.FontFamily, ' + IntToStr(c.FontSize) + '.0F)');
+      cols := SplitItems(c.Items);
+      for j := 0 to High(cols) do
+        St(n + '.Items.Add(' + NetStr(cols[j], VB) + ')');
     end;
+    if ColorRGB(c.ForeColor, r, g, b) then
+      St(n + '.ForeColor = Color.FromArgb(' + IntToStr(r) + ', ' + IntToStr(g) + ', ' + IntToStr(b) + ')');
+    if ColorRGB(c.BackColor, r, g, b) then
+      St(n + '.BackColor = Color.FromArgb(' + IntToStr(r) + ', ' + IntToStr(g) + ', ' + IntToStr(b) + ')');
+    if HasFontProp(c) then
+    begin
+      if c.FontBold then hh := 'FontStyle.Bold' else hh := 'FontStyle.Regular';
+      if VB then St(n + '.Font = New Font(' + NetStr(FontFace(c), True) + ', ' + IntToStr(FontPt(c)) + '.0F, ' + hh + ')')
+      else St(n + '.Font = new Font(' + NetStr(FontFace(c), False) + ', ' + IntToStr(FontPt(c)) + '.0F, ' + hh + ')');
+    end;
+    if PropSupported(M.Backend, c.Kind, 'TextAlign') and (c.TextAlign <> 0) then
+    begin
+      if c.Kind in [ckEdit, ckMemo, ckRichText] then
+      begin
+        if c.TextAlign = 1 then hh := 'HorizontalAlignment.Center' else hh := 'HorizontalAlignment.Right';
+        St(n + '.TextAlign = ' + hh);
+      end
+      else
+      begin
+        if c.TextAlign = 1 then hh := 'ContentAlignment.MiddleCenter' else hh := 'ContentAlignment.MiddleRight';
+        St(n + '.TextAlign = ' + hh);
+      end;
+    end;
+    if c.ReadOnly then
+    begin
+      if c.Kind in [ckEdit, ckMemo, ckRichText, ckMaskedTextBox] then
+        St(n + '.ReadOnly = ' + BoolS(True))
+      else if c.Kind = ckComboBox then
+        St(n + '.DropDownStyle = ComboBoxStyle.DropDownList');
+    end;
+    if (c.MaxLength > 0) and (c.Kind in [ckEdit, ckMemo, ckRichText, ckMaskedTextBox]) then
+      St(n + '.MaxLength = ' + IntToStr(c.MaxLength));
+    if not c.TabStop then St(n + '.TabStop = ' + BoolS(False));
     if not c.Enabled then St(n + '.Enabled = ' + BoolS(False));
     if not c.Visible then St(n + '.Visible = ' + BoolS(False));
-    if (c.Handler <> '') and KindHasEvent(c.Kind) then
+    evs := EventsForKind(c.Kind);
+    for j := 0 to High(evs) do
     begin
-      if VB then St('AddHandler ' + n + '.' + NetEvent(c.Kind) + ', AddressOf ' + c.Handler)
-      else St(n + '.' + NetEvent(c.Kind) + ' += delegate { ' + c.Handler + '(); }');
+      hh := CompEventHandler(c, evs[j]);
+      if hh = '' then Continue;
+      if VB then St('AddHandler ' + n + '.' + NetEventName(c.Kind, evs[j]) + ', AddressOf ' + hh)
+      else St(n + '.' + NetEventName(c.Kind, evs[j]) + ' += delegate { ' + hh + '(); }');
     end;
   end;
   L(s);
@@ -3030,6 +3617,16 @@ begin
     p := parents[i];
     if p >= 0 then par := M.Comps[p].Name + '.Controls.Add(' else par := 'Controls.Add(';
     if VB then St(par + M.Comps[i].Name + ')') else St(par + M.Comps[i].Name + ')');
+  end;
+  if EventHandlerOf(M.FormEvents, 'Load') <> '' then
+  begin
+    if VB then St('AddHandler Me.Load, AddressOf ' + EventHandlerOf(M.FormEvents, 'Load'))
+    else St('Load += delegate { ' + EventHandlerOf(M.FormEvents, 'Load') + '(); }');
+  end;
+  if EventHandlerOf(M.FormEvents, 'Closing') <> '' then
+  begin
+    if VB then St('AddHandler Me.FormClosing, AddressOf ' + EventHandlerOf(M.FormEvents, 'Closing'))
+    else St('FormClosing += delegate { ' + EventHandlerOf(M.FormEvents, 'Closing') + '(); }');
   end;
   if VB then L(s, '    End Sub') else L(s, '    }');
   L(s, cmt + ' ' + TOK_HE);
@@ -3264,10 +3861,10 @@ begin
   userArea := Copy(s, ue, tb - ue);
 
   stubs := '';
-  for i := 0 to M.Count - 1 do
-    if (M.Comps[i].Handler <> '') and not HasDef(userArea, M.Backend, M.Comps[i].Handler) then
+  for i := 0 to High(AllHandlers(M)) do
+    if not HasDef(userArea, M.Backend, AllHandlers(M)[i]) then
     begin
-      one := StubFor(bk, M.Comps[i].Handler);
+      one := StubFor(bk, AllHandlers(M)[i]);
       stubs := stubs + ToEol(one + #10, eol);
     end;
   if stubs <> '' then

@@ -2,7 +2,7 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-> **Status: development resumed — stage 15, version 0.15.1**
+> **Status: development resumed — stage 16, version 0.16.0**
 > This project was paused at stage 5 and is now being developed again. It is not a finished product.
 > Please check the known limitations in [11. Current limitations](#11-current-limitations-next-steps) first.
 
@@ -134,13 +134,30 @@ New properties, saved in the `.mfm` only when they differ from the default (so e
 |---|---|---|
 | `Enabled` | True | Win32 `EnableWindow`, Python `config(state='disabled')`, Java `setEnabled(false)`, .NET `Enabled = false` |
 | `Visible` | True | Win32 `ShowWindow(SW_HIDE)`, Python `place_forget()`, Java `setVisible(false)`, .NET `Visible = false`. Shown dotted with a "숨김" (hidden) mark on the design surface |
-| `FontSize` | 0 (default) | Point size in Segoe UI: Win32 `CreateFont` + `WM_SETFONT`, Python `config(font=...)`, Java `deriveFont`, .NET `Font` |
+| `FontSize` | 0 (default) | Point size: Win32 `CreateFont` + `WM_SETFONT`, Python `config(font=...)`, Java `Font`, .NET `Font` |
+| `ForeColor` / `BackColor` | (default) | `#RRGGBB` or a color name (`red`, `navy`, ...). Double-click the row for the ChooseColor dialog. .NET `ForeColor`/`BackColor`, Java `setForeground`/`setBackground`, Python `config(fg=/bg=)`. **Not applied in the Win32 family** (rows are hidden there) |
+| `FontName` / `FontBold` | (default) / False | Combined with FontSize in all backends |
+| `TextAlign` | Left | Left/Center/Right dropdown. Button/Label/Edit/Memo/CheckBox/RadioButton/RichText/LinkLabel (Memo/RichText excluded in Python/Java) |
+| `Items` | (empty) | ListBox/ComboBox/CheckedListBox items separated by `\|`, e.g. `Apple\|Banana`. Win32 `LB_ADDSTRING`/`CB_ADDSTRING`, Python `insert`/`values`, Java list model/`addItem`, .NET `Items.Add` |
+| `ReadOnly` | False | Edit/Memo/RichText/MaskedTextBox/ComboBox. ComboBox becomes drop-down-list only |
+| `MaxLength` | 0 (no limit) | Edit/Memo/RichText/MaskedTextBox (Python: Edit only, via `validatecommand`; Java: `DocumentFilter`; Win32: `EM_LIMITTEXT`) |
+| `TabStop` | True | Win32 removes `WS_TABSTOP`, Python `takefocus=0`, Java `setFocusable(false)`, .NET `TabStop = false` |
 
-Limitations: in Python, widgets without a `state`/`font` option (frames, some ttk widgets) silently ignore Enabled/FontSize. In Java, FontSize does not change a GroupBox titled border's font. NumericUpDown in the Win32 family applies Enabled/Visible to both the buddy Edit and the up-down; Java scroll-pane controls apply Visible/Enabled to the scroll pane as well.
+Only properties the current backend can apply are shown in the inspector. Limitations: in Python, widgets without a `state`/`font`/`fg`/`bg` option (frames, some ttk widgets) silently ignore those properties, and ReadOnly Memo/RichText becomes `state='disabled'`. In Java, the font does not change a GroupBox titled border's font. NumericUpDown in the Win32 family applies Enabled/Visible to both the buddy Edit and the up-down; Java scroll-pane controls apply Visible/Enabled to the scroll pane as well.
 
-The **Events** tab shows the event name, the handler name (editable), the connection status (연결됨/미연결), and a hint. Double-clicking the Handler row creates the handler or jumps to it in the source, just like double-clicking the component. Components without an event say so, and the form itself has no events in code generation (shown as information only).
+The **Events** tab lists every event the current backend can wire, one row per event with its handler name (editable; connected rows are marked 연결됨). Double-clicking an event row creates that handler (default name `Component_Event`, the primary event keeps the old `ComponentClick`/`ComponentChange` name) or jumps to it in the source. Clearing a handler name disconnects the event. Selecting the form shows the form events **Load** and **Closing**. Existing `.mfm` files keep working: the old single `Handler=` is the primary event, additional events are stored as `Events=DoubleClick=Name;KeyDown=Name`, and form events as `Events=` in the `[Form]` section.
 
-Each component has one event (Button/CheckBox/Radio/Label/ListBox/PictureBox/LinkLabel = `OnClick`, Edit/Memo/ComboBox/TrackBar/TreeView/ListView/TabControl/NumericUpDown/RichText/DataGridView/MaskedTextBox/CheckedListBox/MonthCalendar = `OnChange`). GroupBox, Panel, ProgressBar, DateTimePicker, and Custom have no event.
+| Event | .NET (C#/VB.NET) | Java | Python | Win32 family |
+|---|---|---|---|---|
+| Primary (Click/TextChanged/SelectedIndexChanged/ValueChanged/CheckedChanged/Change) | ● | ● | ● | ● |
+| Click, DoubleClick | ● | ● (MouseListener) | ● (`<Button-1>`, `<Double-Button-1>`) | ◐ notification codes only (Button/CheckBox/Radio/Label/ListBox/ComboBox/TreeView/ListView) |
+| TextChanged, SelectedIndexChanged, ValueChanged, CheckedChanged | ● | ● | ● | ◐ ComboBox `CBN_EDITCHANGE`, TreeView/ListView/TabControl selection, CheckBox/RadioButton click |
+| KeyDown, KeyPress | ● | ● (KeyListener) | ● (`<KeyPress>`, `<Key>`) | – (would need subclassing) |
+| MouseEnter, MouseLeave | ● | ● | ● (`<Enter>`, `<Leave>`) | – |
+| GotFocus, LostFocus | ● (`Enter`/`Leave`) | ● (FocusListener) | ● (`<FocusIn>`, `<FocusOut>`) | ◐ Edit/Memo/RichText/ListBox/ComboBox focus notifications |
+| Form Load, Closing | ● (`Load`/`FormClosing`) | ● (`windowOpened`/`windowClosing`) | ● (`after(0)`, `WM_DELETE_WINDOW`) | ● (`WM_CREATE`/`WM_CLOSE`) |
+
+GroupBox, Panel, ProgressBar, DateTimePicker, and Custom have no component events. Handler skeletons are added only when no definition exists in the user area, so existing handler bodies are never touched.
 
 **GroupBox / Panel are "frames".** They are not parents that contain other components but graphic elements laid behind them (always added at the very back), so moving a frame does not move the components inside it (.NET backends are the exception: controls inside a frame become real children and move with it at runtime). To move a frame and its contents together, select them all with **rubber-band selection**. (Rubber-band selection only selects a frame when the frame lies completely inside the band.)
 

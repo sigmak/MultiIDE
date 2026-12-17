@@ -23,6 +23,15 @@ type
     Checked: Boolean;
     Enabled, Visible: Boolean;            { 기본 True. False 일 때만 .mfm 에 저장 }
     FontSize: Integer;                    { 0 = 기본 글꼴, 그 외 pt 크기 }
+    ForeColor, BackColor: UnicodeString;  { '#RRGGBB' 또는 색상 이름, 빈 값 = 기본 }
+    FontName: UnicodeString;              { 빈 값 = 기본 글꼴 }
+    FontBold: Boolean;
+    TextAlign: Integer;                   { 0=Left, 1=Center, 2=Right }
+    Items: UnicodeString;                 { ListBox/ComboBox/CheckedListBox 항목, '|' 구분 }
+    ReadOnly: Boolean;
+    MaxLength: Integer;                   { 0 = 제한 없음 }
+    TabStop: Boolean;                     { 기본 True }
+    Events: UnicodeString;                { 추가 이벤트 'Click=핸들러;KeyDown=핸들러' (대표 이벤트는 Handler) }
     Value, MaxV: Integer;                 { ProgressBar / TrackBar / NumericUpDown }
     WinClass, LibPath, StyleHex: UnicodeString;   { Custom: 윈도우 클래스(.NET 은 형식 이름), DLL/어셈블리, 스타일(16진수) }
   end;
@@ -48,6 +57,23 @@ function KindIsFrame(K: TCompKind): Boolean;       // GroupBox / Panel: 다른 �
 function KindEventLabel(K: TCompKind): UnicodeString;     // OnClick / OnChange
 function KindEventSuffix(K: TCompKind): UnicodeString;    // Click / Change
 function IsValidIdent(const S: UnicodeString): Boolean;
+{ 대표 이벤트의 표준 이름 (Click/TextChanged/SelectedIndexChanged/ValueChanged/CheckedChanged/Change) }
+function KindPrimaryEvent(K: TCompKind): UnicodeString;
+{ 이 종류에서 연결할 수 있는 이벤트 이름 목록 (대표 이벤트 포함) }
+function EventsForKind(K: TCompKind): TWideArray;
+{ 폼 이벤트 이름 목록 }
+function FormEventNames: TWideArray;
+{ 'Ev=Handler;Ev2=Handler2' 인코딩에서 핸들러 조회/설정 }
+function EventHandlerOf(const Events, Ev: UnicodeString): UnicodeString;
+procedure SetEventHandler(var Events: UnicodeString; const Ev, Handler: UnicodeString);
+{ 컴포넌트의 이벤트 핸들러 (대표 이벤트는 Handler 필드) }
+function CompEventHandler(const C: TComp; const Ev: UnicodeString): UnicodeString;
+procedure SetCompEventHandler(var C: TComp; const Ev, Handler: UnicodeString);
+{ 색상 문자열 정규화: '' 또는 '#RRGGBB' (이름도 허용, 모르면 '') }
+function NormalizeColor(const S: UnicodeString): UnicodeString;
+function ColorRGB(const S: UnicodeString; out R, G, B: Integer): Boolean;
+{ Items('|' 구분) 분리 }
+function SplitItems(const S: UnicodeString): TWideArray;
 function OneLine(const S: UnicodeString): UnicodeString;
 
 type
@@ -64,6 +90,7 @@ type
     procedure Parse(const B: RawByteString);
   public
     Name, Caption, Backend: UnicodeString;
+    FormEvents: UnicodeString;            { 폼 이벤트 'Load=핸들러;Closing=핸들러' }
     Width, Height: Integer;
     Comps: array of TComp;
     Sel: Integer;                 // -1 = 폼, 0.. = 주 선택 컴포넌트 (저장되지 않음)
@@ -150,6 +177,195 @@ begin
     Result := 'Click';
 end;
 
+
+function KindPrimaryEvent(K: TCompKind): UnicodeString;
+begin
+  case K of
+    ckEdit, ckMemo, ckRichText, ckMaskedTextBox: Result := 'TextChanged';
+    ckListBox, ckComboBox, ckListView, ckTabControl, ckCheckedListBox: Result := 'SelectedIndexChanged';
+    ckTrackBar, ckNumeric: Result := 'ValueChanged';
+    ckCheckBox, ckRadioButton: Result := 'CheckedChanged';
+    ckTreeView, ckDataGridView, ckMonthCalendar: Result := 'Change';
+  else
+    Result := 'Click';
+  end;
+end;
+
+function EventsForKind(K: TCompKind): TWideArray;
+  procedure Add(const E: UnicodeString);
+  var
+    i: Integer;
+  begin
+    for i := 0 to High(Result) do
+      if Result[i] = E then Exit;
+    SetLength(Result, Length(Result) + 1);
+    Result[High(Result)] := E;
+  end;
+begin
+  SetLength(Result, 0);
+  if not KindHasEvent(K) then Exit;
+  Add(KindPrimaryEvent(K));
+  Add('Click');
+  Add('DoubleClick');
+  if K in [ckEdit, ckMemo, ckRichText, ckMaskedTextBox, ckComboBox] then Add('TextChanged');
+  if K in [ckListBox, ckComboBox, ckListView, ckTabControl, ckCheckedListBox, ckTreeView] then
+    Add('SelectedIndexChanged');
+  if K in [ckTrackBar, ckNumeric] then Add('ValueChanged');
+  if K in [ckCheckBox, ckRadioButton, ckCheckedListBox] then Add('CheckedChanged');
+  Add('KeyDown');
+  Add('KeyPress');
+  Add('MouseEnter');
+  Add('MouseLeave');
+  Add('GotFocus');
+  Add('LostFocus');
+end;
+
+function FormEventNames: TWideArray;
+begin
+  SetLength(Result, 2);
+  Result[0] := 'Load';
+  Result[1] := 'Closing';
+end;
+
+function EventHandlerOf(const Events, Ev: UnicodeString): UnicodeString;
+var
+  i, st, eq: Integer;
+  part: UnicodeString;
+begin
+  Result := '';
+  st := 1;
+  for i := 1 to Length(Events) + 1 do
+    if (i > Length(Events)) or (Events[i] = ';') then
+    begin
+      part := Trim(Copy(Events, st, i - st));
+      eq := Pos('=', part);
+      if (eq > 1) and (LowerCase(Trim(Copy(part, 1, eq - 1))) = LowerCase(Ev)) then
+        Exit(Trim(Copy(part, eq + 1, MaxInt)));
+      st := i + 1;
+    end;
+end;
+
+procedure SetEventHandler(var Events: UnicodeString; const Ev, Handler: UnicodeString);
+var
+  i, st, eq: Integer;
+  part, out_: UnicodeString;
+begin
+  out_ := '';
+  st := 1;
+  for i := 1 to Length(Events) + 1 do
+    if (i > Length(Events)) or (Events[i] = ';') then
+    begin
+      part := Trim(Copy(Events, st, i - st));
+      eq := Pos('=', part);
+      if (part <> '') and (eq > 1) and
+        (LowerCase(Trim(Copy(part, 1, eq - 1))) <> LowerCase(Ev)) then
+      begin
+        if out_ <> '' then out_ := out_ + ';';
+        out_ := out_ + part;
+      end;
+      st := i + 1;
+    end;
+  if Trim(Handler) <> '' then
+  begin
+    if out_ <> '' then out_ := out_ + ';';
+    out_ := out_ + Ev + '=' + Trim(Handler);
+  end;
+  Events := out_;
+end;
+
+function CompEventHandler(const C: TComp; const Ev: UnicodeString): UnicodeString;
+begin
+  if LowerCase(Ev) = LowerCase(KindPrimaryEvent(C.Kind)) then
+    Result := C.Handler
+  else
+    Result := EventHandlerOf(C.Events, Ev);
+end;
+
+procedure SetCompEventHandler(var C: TComp; const Ev, Handler: UnicodeString);
+begin
+  if LowerCase(Ev) = LowerCase(KindPrimaryEvent(C.Kind)) then
+    C.Handler := Trim(Handler)
+  else
+    SetEventHandler(C.Events, Ev, Handler);
+end;
+
+function NormalizeColor(const S: UnicodeString): UnicodeString;
+var
+  t: UnicodeString;
+  i: Integer;
+begin
+  t := Trim(S);
+  if t = '' then Exit('');
+  if (Length(t) = 7) and (t[1] = '#') then
+  begin
+    for i := 2 to 7 do
+      if not (((t[i] >= '0') and (t[i] <= '9')) or ((t[i] >= 'A') and (t[i] <= 'F')) or
+        ((t[i] >= 'a') and (t[i] <= 'f'))) then Exit('');
+    Exit('#' + UpperCase(Copy(t, 2, 6)));
+  end;
+  case LowerCase(t) of
+    'black': Result := '#000000';
+    'white': Result := '#FFFFFF';
+    'red': Result := '#FF0000';
+    'green': Result := '#008000';
+    'lime': Result := '#00FF00';
+    'blue': Result := '#0000FF';
+    'navy': Result := '#000080';
+    'yellow': Result := '#FFFF00';
+    'orange': Result := '#FFA500';
+    'purple': Result := '#800080';
+    'pink': Result := '#FFC0CB';
+    'brown': Result := '#A52A2A';
+    'gray', 'grey': Result := '#808080';
+    'silver': Result := '#C0C0C0';
+    'cyan', 'aqua': Result := '#00FFFF';
+    'magenta', 'fuchsia': Result := '#FF00FF';
+    'teal': Result := '#008080';
+    'maroon': Result := '#800000';
+    'olive': Result := '#808000';
+  else
+    Result := '';
+  end;
+end;
+
+function ColorRGB(const S: UnicodeString; out R, G, B: Integer): Boolean;
+var
+  t: UnicodeString;
+begin
+  t := NormalizeColor(S);
+  Result := t <> '';
+  if not Result then
+  begin
+    R := 0; G := 0; B := 0;
+    Exit;
+  end;
+  R := StrToInt('$' + Copy(t, 2, 2));
+  G := StrToInt('$' + Copy(t, 4, 2));
+  B := StrToInt('$' + Copy(t, 6, 2));
+end;
+
+function SplitItems(const S: UnicodeString): TWideArray;
+var
+  i, st: Integer;
+  t, part: UnicodeString;
+begin
+  SetLength(Result, 0);
+  t := Trim(OneLine(S));
+  if t = '' then Exit;
+  st := 1;
+  for i := 1 to Length(t) + 1 do
+    if (i > Length(t)) or (t[i] = '|') then
+    begin
+      part := Trim(Copy(t, st, i - st));
+      if part <> '' then
+      begin
+        SetLength(Result, Length(Result) + 1);
+        Result[High(Result)] := part;
+      end;
+      st := i + 1;
+    end;
+end;
+
 function IsValidIdent(const S: UnicodeString): Boolean;
 var
   i: Integer;
@@ -182,6 +398,7 @@ begin
   Name := 'Form1';
   Caption := 'Form1';
   Backend := '';
+  FormEvents := '';
   Width := 400;
   Height := 300;
   Sel := -1;
@@ -235,6 +452,16 @@ begin
   c.Enabled := True;
   c.Visible := True;
   c.FontSize := 0;
+  c.ForeColor := '';
+  c.BackColor := '';
+  c.FontName := '';
+  c.FontBold := False;
+  c.TextAlign := 0;
+  c.Items := '';
+  c.ReadOnly := False;
+  c.MaxLength := 0;
+  c.TabStop := True;
+  c.Events := '';
   c.Value := 0;
   c.MaxV := 100;
   c.WinClass := '';
@@ -440,6 +667,15 @@ begin
         if not Comps[i].Enabled then ini.SetInt(s, 'Enabled', 0);
         if not Comps[i].Visible then ini.SetInt(s, 'Visible', 0);
         if Comps[i].FontSize > 0 then ini.SetInt(s, 'FontSize', Comps[i].FontSize);
+        if Comps[i].ForeColor <> '' then ini.SetValue(s, 'ForeColor', Comps[i].ForeColor);
+        if Comps[i].BackColor <> '' then ini.SetValue(s, 'BackColor', Comps[i].BackColor);
+        if Comps[i].FontName <> '' then ini.SetValue(s, 'FontName', OneLine(Comps[i].FontName));
+        if Comps[i].FontBold then ini.SetInt(s, 'FontBold', 1);
+        if Comps[i].TextAlign <> 0 then ini.SetInt(s, 'TextAlign', Comps[i].TextAlign);
+        if Comps[i].Items <> '' then ini.SetValue(s, 'Items', OneLine(Comps[i].Items));
+        if Comps[i].ReadOnly then ini.SetInt(s, 'ReadOnly', 1);
+        if Comps[i].MaxLength > 0 then ini.SetInt(s, 'MaxLength', Comps[i].MaxLength);
+        if not Comps[i].TabStop then ini.SetInt(s, 'TabStop', 0);
         ini.SetInt(s, 'Value', Comps[i].Value);
         ini.SetInt(s, 'Max', Comps[i].MaxV);
         ini.SetValue(s, 'Class', Comps[i].WinClass);
@@ -498,6 +734,18 @@ begin
       c.Visible := ini.GetInt(secs[i], 'Visible', 1) <> 0;
       c.FontSize := ini.GetInt(secs[i], 'FontSize', 0);
       if (c.FontSize < 0) or (c.FontSize > 72) then c.FontSize := 0;
+      c.ForeColor := NormalizeColor(ini.Get(secs[i], 'ForeColor', ''));
+      c.BackColor := NormalizeColor(ini.Get(secs[i], 'BackColor', ''));
+      c.FontName := ini.Get(secs[i], 'FontName', '');
+      c.FontBold := ini.GetInt(secs[i], 'FontBold', 0) <> 0;
+      c.TextAlign := ini.GetInt(secs[i], 'TextAlign', 0);
+      if (c.TextAlign < 0) or (c.TextAlign > 2) then c.TextAlign := 0;
+      c.Items := ini.Get(secs[i], 'Items', '');
+      c.ReadOnly := ini.GetInt(secs[i], 'ReadOnly', 0) <> 0;
+      c.MaxLength := ini.GetInt(secs[i], 'MaxLength', 0);
+      if c.MaxLength < 0 then c.MaxLength := 0;
+      c.TabStop := ini.GetInt(secs[i], 'TabStop', 1) <> 0;
+      c.Events := '';   { 붙여넣기에서는 이벤트 연결을 비운다 }
       c.Value := ini.GetInt(secs[i], 'Value', 0);
       c.MaxV := ini.GetInt(secs[i], 'Max', 100);
       c.WinClass := ini.Get(secs[i], 'Class', '');
@@ -545,6 +793,7 @@ begin
     ini.SetInt('Form', 'Width', Width);
     ini.SetInt('Form', 'Height', Height);
     ini.SetValue('Form', 'CodeGen', Backend);
+    if FormEvents <> '' then ini.SetValue('Form', 'Events', FormEvents);
     for i := 0 to High(Comps) do
     begin
       s := Comps[i].Name;
@@ -558,7 +807,17 @@ begin
       if not Comps[i].Enabled then ini.SetInt(s, 'Enabled', 0);
       if not Comps[i].Visible then ini.SetInt(s, 'Visible', 0);
       if Comps[i].FontSize > 0 then ini.SetInt(s, 'FontSize', Comps[i].FontSize);
+      if Comps[i].ForeColor <> '' then ini.SetValue(s, 'ForeColor', Comps[i].ForeColor);
+      if Comps[i].BackColor <> '' then ini.SetValue(s, 'BackColor', Comps[i].BackColor);
+      if Comps[i].FontName <> '' then ini.SetValue(s, 'FontName', OneLine(Comps[i].FontName));
+      if Comps[i].FontBold then ini.SetInt(s, 'FontBold', 1);
+      if Comps[i].TextAlign <> 0 then ini.SetInt(s, 'TextAlign', Comps[i].TextAlign);
+      if Comps[i].Items <> '' then ini.SetValue(s, 'Items', OneLine(Comps[i].Items));
+      if Comps[i].ReadOnly then ini.SetInt(s, 'ReadOnly', 1);
+      if Comps[i].MaxLength > 0 then ini.SetInt(s, 'MaxLength', Comps[i].MaxLength);
+      if not Comps[i].TabStop then ini.SetInt(s, 'TabStop', 0);
       ini.SetValue(s, 'Handler', Comps[i].Handler);
+      if Comps[i].Events <> '' then ini.SetValue(s, 'Events', Comps[i].Events);
       if KindHasValue(Comps[i].Kind) then
       begin
         ini.SetInt(s, 'Value', Comps[i].Value);
@@ -595,6 +854,7 @@ begin
     Width := ini.GetInt('Form', 'Width', 400);
     Height := ini.GetInt('Form', 'Height', 300);
     Backend := ini.Get('Form', 'CodeGen', '');
+    FormEvents := ini.Get('Form', 'Events', '');
     if Width < 40 then Width := 40;
     if Height < 40 then Height := 40;
     SetLength(Comps, 0);
@@ -623,6 +883,18 @@ begin
       c.Visible := ini.GetInt(secs[i], 'Visible', 1) <> 0;
       c.FontSize := ini.GetInt(secs[i], 'FontSize', 0);
       if (c.FontSize < 0) or (c.FontSize > 72) then c.FontSize := 0;
+      c.ForeColor := NormalizeColor(ini.Get(secs[i], 'ForeColor', ''));
+      c.BackColor := NormalizeColor(ini.Get(secs[i], 'BackColor', ''));
+      c.FontName := ini.Get(secs[i], 'FontName', '');
+      c.FontBold := ini.GetInt(secs[i], 'FontBold', 0) <> 0;
+      c.TextAlign := ini.GetInt(secs[i], 'TextAlign', 0);
+      if (c.TextAlign < 0) or (c.TextAlign > 2) then c.TextAlign := 0;
+      c.Items := ini.Get(secs[i], 'Items', '');
+      c.ReadOnly := ini.GetInt(secs[i], 'ReadOnly', 0) <> 0;
+      c.MaxLength := ini.GetInt(secs[i], 'MaxLength', 0);
+      if c.MaxLength < 0 then c.MaxLength := 0;
+      c.TabStop := ini.GetInt(secs[i], 'TabStop', 1) <> 0;
+      c.Events := ini.Get(secs[i], 'Events', '');
       c.Value := ini.GetInt(secs[i], 'Value', 0);
       c.MaxV := ini.GetInt(secs[i], 'Max', 100);
       c.WinClass := ini.Get(secs[i], 'Class', '');

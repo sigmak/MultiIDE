@@ -2,7 +2,7 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-> **상태: 개발 재개 — 15단계, 버전 0.15.1**
+> **상태: 개발 재개 — 16단계, 버전 0.16.0**
 > 5단계까지 중단됐던 프로젝트를 다시 이어서 개발 중입니다. 완성된 제품은 아닙니다.
 > 알려진 한계는 [11. 현재 한계](#11-현재-한계-다음-단계)를 먼저 확인하세요.
 
@@ -133,13 +133,30 @@ build.bat debug    (디버그)
 |---|---|---|
 | `Enabled` | True | Win32 `EnableWindow`, Python `config(state='disabled')`, Java `setEnabled(false)`, .NET `Enabled = false` |
 | `Visible` | True | Win32 `ShowWindow(SW_HIDE)`, Python `place_forget()`, Java `setVisible(false)`, .NET `Visible = false`. 디자인 화면에서는 점선과 "숨김" 표시로 보입니다 |
-| `FontSize` | 0 (기본) | Segoe UI pt 크기: Win32 `CreateFont` + `WM_SETFONT`, Python `config(font=...)`, Java `deriveFont`, .NET `Font` |
+| `FontSize` | 0 (기본) | pt 크기: Win32 `CreateFont` + `WM_SETFONT`, Python `config(font=...)`, Java `Font`, .NET `Font` |
+| `ForeColor` / `BackColor` | (기본) | `#RRGGBB` 또는 색상 이름(`red`, `navy` 등). 행을 더블클릭하면 색상 선택 대화상자가 열립니다. .NET `ForeColor`/`BackColor`, Java `setForeground`/`setBackground`, Python `config(fg=/bg=)`. **Win32 계열은 미적용**(해당 백엔드에서는 행이 숨겨집니다) |
+| `FontName` / `FontBold` | (기본) / False | FontSize와 함께 전 백엔드에 적용 |
+| `TextAlign` | Left | Left/Center/Right 드롭다운. Button/Label/Edit/Memo/CheckBox/RadioButton/RichText/LinkLabel (Python/Java는 Memo/RichText 제외) |
+| `Items` | (없음) | ListBox/ComboBox/CheckedListBox 항목을 `\|`로 구분. 예: `Apple\|Banana`. Win32 `LB_ADDSTRING`/`CB_ADDSTRING`, Python `insert`/`values`, Java 리스트 모델/`addItem`, .NET `Items.Add` |
+| `ReadOnly` | False | Edit/Memo/RichText/MaskedTextBox/ComboBox. ComboBox는 드롭다운 목록 전용이 됩니다 |
+| `MaxLength` | 0 (제한 없음) | Edit/Memo/RichText/MaskedTextBox (Python은 Edit만 `validatecommand`, Java는 `DocumentFilter`, Win32는 `EM_LIMITTEXT`) |
+| `TabStop` | True | Win32는 `WS_TABSTOP` 제거, Python `takefocus=0`, Java `setFocusable(false)`, .NET `TabStop = false` |
 
-한계: Python에서는 `state`/`font` 옵션이 없는 위젯(틀, 일부 ttk 위젯)은 Enabled/FontSize를 조용히 무시합니다. Java에서는 FontSize가 GroupBox 제목 테두리의 글꼴까지는 바꾸지 못합니다. Win32 계열 NumericUpDown은 버디 Edit와 업다운 양쪽에 Enabled/Visible을 적용하고, Java 스크롤페인 컨트롤은 스크롤페인에도 적용합니다.
+속성창에는 현재 백엔드가 적용할 수 있는 속성만 표시됩니다. 한계: Python에서는 `state`/`font`/`fg`/`bg` 옵션이 없는 위젯(틀, 일부 ttk 위젯)은 해당 속성을 조용히 무시하고, ReadOnly인 Memo/RichText는 `state='disabled'`가 됩니다. Java에서는 글꼴이 GroupBox 제목 테두리의 글꼴까지는 바꾸지 못합니다. Win32 계열 NumericUpDown은 버디 Edit와 업다운 양쪽에 Enabled/Visible을 적용하고, Java 스크롤페인 컨트롤은 스크롤페인에도 적용합니다.
 
-**이벤트** 탭은 이벤트 이름, 핸들러 이름(편집 가능), 연결 상태(연결됨/미연결), 안내를 보여줍니다. Handler 행을 더블클릭하면 컴포넌트 더블클릭과 마찬가지로 핸들러를 만들거나 소스로 이동합니다. 이벤트가 없는 컴포넌트는 그 사유를 표시하고, 폼 자체 이벤트는 코드 생성에 없어 정보 행으로만 표시합니다.
+**이벤트** 탭은 현재 백엔드가 연결할 수 있는 이벤트를 행 목록으로 보여줍니다(핸들러 이름 편집 가능, 연결된 행은 연결됨 표시). 이벤트 행을 더블클릭하면 그 핸들러를 만들거나(기본 이름 `컴포넌트_이벤트`, 대표 이벤트는 기존 `컴포넌트Click`/`컴포넌트Change` 유지) 소스로 이동합니다. 핸들러 이름을 비우면 연결이 해제됩니다. 폼을 선택하면 폼 이벤트 **Load**와 **Closing**이 나옵니다. 기존 `.mfm` 파일은 그대로 동작합니다: 기존 단일 `Handler=`가 대표 이벤트이고, 추가 이벤트는 `Events=DoubleClick=이름;KeyDown=이름`, 폼 이벤트는 `[Form]` 절의 `Events=`로 저장됩니다.
 
-각 컴포넌트의 이벤트는 하나입니다(Button/CheckBox/Radio/Label/ListBox/PictureBox/LinkLabel = `OnClick`, Edit/Memo/ComboBox/TrackBar/TreeView/ListView/TabControl/NumericUpDown/RichText/DataGridView/MaskedTextBox/CheckedListBox/MonthCalendar = `OnChange`). GroupBox, Panel, ProgressBar, DateTimePicker, Custom은 이벤트가 없습니다.
+| 이벤트 | .NET (C#/VB.NET) | Java | Python | Win32 계열 |
+|---|---|---|---|---|
+| 대표 이벤트 (Click/TextChanged/SelectedIndexChanged/ValueChanged/CheckedChanged/Change) | ● | ● | ● | ● |
+| Click, DoubleClick | ● | ● (MouseListener) | ● (`<Button-1>`, `<Double-Button-1>`) | ◐ 알림 코드가 있는 종류만 (Button/CheckBox/Radio/Label/ListBox/ComboBox/TreeView/ListView) |
+| TextChanged, SelectedIndexChanged, ValueChanged, CheckedChanged | ● | ● | ● | ◐ ComboBox `CBN_EDITCHANGE`, TreeView/ListView/TabControl 선택, CheckBox/RadioButton 클릭 |
+| KeyDown, KeyPress | ● | ● (KeyListener) | ● (`<KeyPress>`, `<Key>`) | – (서브클래싱 필요) |
+| MouseEnter, MouseLeave | ● | ● | ● (`<Enter>`, `<Leave>`) | – |
+| GotFocus, LostFocus | ● (`Enter`/`Leave`) | ● (FocusListener) | ● (`<FocusIn>`, `<FocusOut>`) | ◐ Edit/Memo/RichText/ListBox/ComboBox 포커스 알림 |
+| 폼 Load, Closing | ● (`Load`/`FormClosing`) | ● (`windowOpened`/`windowClosing`) | ● (`after(0)`, `WM_DELETE_WINDOW`) | ● (`WM_CREATE`/`WM_CLOSE`) |
+
+GroupBox, Panel, ProgressBar, DateTimePicker, Custom은 컴포넌트 이벤트가 없습니다. 핸들러 골격은 사용자 영역에 정의가 없을 때만 추가되므로 기존 핸들러 본문은 건드리지 않습니다.
 
 **GroupBox / Panel은 "틀"입니다.** 다른 컴포넌트를 담는 부모가 아니라 뒤쪽에 깔리는 그림 요소라서(항상 맨 뒤에 추가됩니다), 틀을 옮길 때 안쪽 컴포넌트는 따라 움직이지 않습니다(.NET 백엔드는 예외: 틀 안의 컨트롤이 실제 자식이 되어 실행 시에는 함께 움직입니다). 틀과 안쪽 컴포넌트를 함께 옮기려면 **영역 선택**으로 한꺼번에 선택하세요. (영역 선택은 틀이 영역 안에 완전히 들어올 때만 틀을 선택합니다.)
 

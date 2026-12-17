@@ -1148,6 +1148,52 @@ begin
   GotoHandler(be, h);
 end;
 
+{ 이벤트 행 더블클릭: 해당 이벤트 핸들러 생성/이동 (Idx=-1 이면 폼 이벤트) }
+procedure DesignEventDblClickImpl(Idx: Integer; const Ev: UnicodeString);
+var
+  f: TFormModel;
+  h, be: UnicodeString;
+  ci: Integer;
+begin
+  if not IsForm(Cur) then Exit;
+  f := Docs[Cur].Form;
+  if Idx < 0 then
+  begin
+    h := EventHandlerOf(f.FormEvents, Ev);
+    if h = '' then
+    begin
+      h := f.Name + '_' + Ev;
+      SetEventHandler(f.FormEvents, Ev, h);
+      f.Commit;
+      SetModified(Cur, True);
+      DesignerRefresh;
+    end;
+  end
+  else
+  begin
+    if Idx > f.Count - 1 then Exit;
+    h := CompEventHandler(f.Comps[Idx], Ev);
+    if h = '' then
+    begin
+      if Ev = KindPrimaryEvent(f.Comps[Idx].Kind) then
+        h := f.Comps[Idx].Name + KindEventSuffix(f.Comps[Idx].Kind)
+      else
+        h := f.Comps[Idx].Name + '_' + Ev;
+      SetCompEventHandler(f.Comps[Idx], Ev, h);
+      f.Commit;
+      SetModified(Cur, True);
+      DesignerRefresh;
+    end;
+  end;
+  be := f.Backend;
+  if not SaveDoc(Cur, False) then Exit;
+  ci := FindDoc(Docs[Cur].CodePath);
+  if ci < 0 then ci := OpenFile(Docs[Cur].CodePath);
+  if ci < 0 then Exit;
+  ActivateDoc(ci);
+  GotoHandler(be, h);
+end;
+
 { F12: 폼 <-> 소스 전환 }
 procedure ToggleFormCode;
 var
@@ -3215,9 +3261,10 @@ end;
 { 현재 소스에 대응하는 폼 문서가 열려 있으면 컴포넌트/핸들러 이름을 후보로 모은다 }
 procedure CompFormWords(out Words: TCompWords; out Sig: UnicodeString);
 var
-  i, j, n: Integer;
+  i, j, k, n: Integer;
   f: TFormModel;
   h: UnicodeString;
+  evs: TWideArray;
   procedure AddW(const W: UnicodeString);
   begin
     if W = '' then Exit;
@@ -3237,6 +3284,9 @@ begin
     begin
       f := Docs[i].Form;
       AddW(f.Name);
+      evs := FormEventNames;
+      for k := 0 to High(evs) do
+        AddW(EventHandlerOf(f.FormEvents, evs[k]));
       for j := 0 to High(f.Comps) do
       begin
         AddW(f.Comps[j].Name);
@@ -3248,6 +3298,9 @@ begin
         if (h = '') and KindHasEvent(f.Comps[j].Kind) then
           h := f.Comps[j].Name + KindEventSuffix(f.Comps[j].Kind);
         AddW(h);
+        evs := EventsForKind(f.Comps[j].Kind);
+        for k := 0 to High(evs) do
+          AddW(CompEventHandler(f.Comps[j], evs[k]));
       end;
       Break;
     end;
@@ -4605,6 +4658,7 @@ begin
   CreateDesigner(hMain, HInstance, Dpi, UIFont);
   OnDesignChanged := @DesignChangedImpl;
   OnDesignDblClick := @DesignDblClickImpl;
+  OnDesignEventDblClick := @DesignEventDblClickImpl;
 end;
 
 procedure DoCommand(Id: Integer; Notify: Integer);
