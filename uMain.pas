@@ -11,7 +11,7 @@ implementation
 
 uses
   Windows, SysUtils, CommCtrl, CommDlg, ShellAPI, RegExpr,
-  uSci, uUtil, uIni, uProfile, uBuild, uDebug, uComplete, uFind, uFormModel, uCodeGen, uDesigner, uSplash;
+  uSci, uUtil, uIni, uProfile, uBuild, uDebug, uComplete, uFind, uFormModel, uCodeGen, uDesigner, uSplash, uNewProject;
 
 const
   CLS_MAIN = 'MultiIDEMainWnd';
@@ -28,7 +28,7 @@ const
   IDM_NEXTERR = 145;
   IDM_SETEXE = 161;  IDM_RELOAD = 162;
   IDM_ABOUT = 181;
-  IDM_NEWFORM = 107;  IDM_TOGGLE = 163;  IDM_PACK = 146;
+  IDM_NEWFORM = 107;  IDM_NEWPROJ = 199;  IDM_TOGGLE = 163;  IDM_PACK = 146;
   IDM_REGSVR = 164;  IDM_OCXINFO = 165;  IDM_NETTYPES = 166;
   IDM_AUTOC_TOGGLE = 167;
   IDM_CALLTIP_TOGGLE = 168;
@@ -968,6 +968,28 @@ begin
   Docs[idx].Title := f.Name + '.mfm';
   UpdateTab(idx);
   ActivateDoc(idx);
+end;
+
+function SavedExe(const P: TProfile): UnicodeString; forward;
+
+procedure DoNewProject;
+var
+  i, prof: Integer;
+  gui: Boolean;
+begin
+  if Length(Profiles) = 0 then Exit;
+  for i := 0 to High(Profiles) do
+    ResolveExe(Profiles[i], SavedExe(Profiles[i]));   { 방금 설치한 것도 반영 }
+  prof := ComboProfile;
+  if not ShowNewProject(hMain, HFONT(SendMessageW(hCombo, WM_GETFONT, 0, 0)), prof, gui) then Exit;
+  SendMessageW(hCombo, CB_SETCURSEL, prof, 0);
+  if gui then
+    NewForm
+  else
+  begin
+    NewFile;
+    SendStr(hSci, SCI_SETTEXT, 0, ConsoleTemplate(Profiles[prof].ExeName));
+  end;
 end;
 
 { 현재 열린 소스에서 핸들러 정의를 찾아 본문으로 이동 }
@@ -4283,6 +4305,7 @@ var
 begin
   mb := CreateMenu;
   m := CreatePopupMenu;
+  AddItem(m, IDM_NEWPROJ, '새 프로젝트(&P)...');
   AddItem(m, IDM_NEW, '새 파일(&N)' + #9 + 'Ctrl+N');
   AddItem(m, IDM_NEWFORM, '새 폼(&F)' + #9 + 'Ctrl+Shift+N');
   AddItem(m, IDM_TOGGLE, '폼/소스 전환(&D)' + #9 + 'F12');
@@ -4476,6 +4499,7 @@ end;
 procedure DoCommand(Id: Integer; Notify: Integer);
 begin
   case Id of
+    IDM_NEWPROJ: DoNewProject;
     IDM_NEW: NewFile;
     IDM_OPEN: DoOpenDialog;
     IDM_SAVE: SaveDoc(Cur, False);
