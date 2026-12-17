@@ -81,6 +81,9 @@ var
   ToolSel: Integer = 0;                     { 0 = 포인터, 1.. = 컴포넌트 종류+1 }
   Rows: array of TPropRow;
   EditRow: Integer = -1;
+  EditShownAt: DWORD = 0;        { 편집 상자가 뜬 시각 (값 영역 더블클릭 판정용) }
+  EditClickAt: DWORD = 0;        { 편집 상자 안 마지막 클릭 시각 }
+  EditClickRow: Integer = -1;
   CustColors: array[0..15] of DWORD = ($FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF,
     $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF,
     $FFFFFF, $FFFFFF, $FFFFFF, $FFFFFF);
@@ -1084,6 +1087,9 @@ begin
   pt.Y := r.Top;
   MapWindowPoints(hProps, hParentWnd, pt, 1);
   EditRow := RowIdx;
+  EditShownAt := GetTickCount;
+  EditClickAt := 0;
+  EditClickRow := -1;
   if Rows[RowIdx].Kind in [rkBool, rkChoice] then
   begin
     SendMessageW(hPBool, CB_RESETCONTENT, 0, 0);
@@ -1140,6 +1146,51 @@ begin
     hex := '#' + IntToHex(r, 2) + IntToHex(g, 2) + IntToHex(b, 2);
     ApplyProp(RowIdx, hex);
   end;
+end;
+
+{ 행 더블클릭 동작: 이벤트 행은 핸들러 생성/이동, 색상 행은 색상 대화상자, Boolean 은 토글.
+  라벨 영역(목록)과 값 영역(편집 상자) 어디서 더블클릭해도 같은 동작을 한다. }
+procedure RowDblClick(Sel: Integer);
+begin
+  if (Sel < 0) or (Sel > High(Rows)) or (Model = nil) then Exit;
+  if (Pos('Event:', Rows[Sel].Key) = 1) and (Model.Sel >= 0) and
+    Assigned(OnDesignEventDblClick) then
+  begin
+    EndEdit(True);
+    OnDesignEventDblClick(Model.Sel, Copy(Rows[Sel].Key, 7, MaxInt));
+  end
+  else if (Pos('FormEvent:', Rows[Sel].Key) = 1) and
+    Assigned(OnDesignEventDblClick) then
+  begin
+    EndEdit(True);
+    OnDesignEventDblClick(-1, Copy(Rows[Sel].Key, 11, MaxInt));
+  end
+  else if (Rows[Sel].Key = 'ForeColor') or (Rows[Sel].Key = 'BackColor') then
+  begin
+    EndEdit(False);
+    PickColor(Sel);
+  end
+  else if (Rows[Sel].Key = 'Handler') and (Model.Sel >= 0) and
+    KindHasEvent(Model.Comps[Model.Sel].Kind) and Assigned(OnDesignDblClick) then
+  begin
+    EndEdit(True);
+    OnDesignDblClick(Model.Sel);
+  end
+  else if Rows[Sel].Kind = rkBool then
+  begin
+    EndEdit(False);
+    if Rows[Sel].Value = 'True' then ApplyProp(Sel, 'False')
+    else ApplyProp(Sel, 'True');
+  end;
+end;
+
+{ 더블클릭 동작이 있는 행인지 (편집 상자 안 클릭 판정용) }
+function RowHasDblClick(Sel: Integer): Boolean;
+begin
+  Result := (Sel >= 0) and (Sel <= High(Rows)) and
+    ((Pos('Event:', Rows[Sel].Key) = 1) or (Pos('FormEvent:', Rows[Sel].Key) = 1) or
+     (Rows[Sel].Key = 'ForeColor') or (Rows[Sel].Key = 'BackColor') or
+     (Rows[Sel].Key = 'Handler'));
 end;
 
 procedure DesignerDrawItem(dis: PDrawItemStruct);
@@ -2307,7 +2358,30 @@ end;
 { ---------------------------------------------------------------- 속성 편집 상자 서브클래스 }
 
 function PEditProc(Wnd: HWND; AMsg: UINT; WP: WPARAM; LP: LPARAM): LRESULT; stdcall;
+var
+  now: DWORD;
 begin
+  { 값 영역 더블클릭: 첫 클릭으로 뜬 편집 상자가 두 번째 클릭을 받아 목록에
+    LBN_DBLCLK 가 오지 않으므로, 편집 상자 표시/클릭 직후의 빠른 클릭을
+    더블클릭으로 판정해 행 동작(색상 대화상자/핸들러 이동)을 실행한다.
+    단일 클릭 편집 흐름은 그대로다. }
+  if (AMsg = WM_LBUTTONDBLCLK) and RowHasDblClick(EditRow) then
+  begin
+    RowDblClick(EditRow);
+    Exit(0);
+  end;
+  if (AMsg = WM_LBUTTONDOWN) and RowHasDblClick(EditRow) then
+  begin
+    now := GetTickCount;
+    if (now - EditShownAt <= GetDoubleClickTime) or
+       ((EditClickRow = EditRow) and (now - EditClickAt <= GetDoubleClickTime)) then
+    begin
+      RowDblClick(EditRow);
+      Exit(0);
+    end;
+    EditClickAt := now;
+    EditClickRow := EditRow;
+  end;
   if AMsg = WM_KEYDOWN then
   begin
     if WP = VK_RETURN then
@@ -2561,41 +2635,7 @@ begin
       if Notify = LBN_SELCHANGE then
         BeginEdit(Integer(SendMessageW(hProps, LB_GETCURSEL, 0, 0)))
       else if Notify = LBN_DBLCLK then
-      begin
-        sel := Integer(SendMessageW(hProps, LB_GETCURSEL, 0, 0));
-        if (sel >= 0) and (sel <= High(Rows)) and (Model <> nil) then
-        begin
-          if (Pos('Event:', Rows[sel].Key) = 1) and (Model.Sel >= 0) and
-            Assigned(OnDesignEventDblClick) then
-          begin
-            EndEdit(True);
-            OnDesignEventDblClick(Model.Sel, Copy(Rows[sel].Key, 7, MaxInt));
-          end
-          else if (Pos('FormEvent:', Rows[sel].Key) = 1) and
-            Assigned(OnDesignEventDblClick) then
-          begin
-            EndEdit(True);
-            OnDesignEventDblClick(-1, Copy(Rows[sel].Key, 11, MaxInt));
-          end
-          else if (Rows[sel].Key = 'ForeColor') or (Rows[sel].Key = 'BackColor') then
-          begin
-            EndEdit(False);
-            PickColor(sel);
-          end
-          else if (Rows[sel].Key = 'Handler') and (Model.Sel >= 0) and
-            KindHasEvent(Model.Comps[Model.Sel].Kind) and Assigned(OnDesignDblClick) then
-          begin
-            EndEdit(True);
-            OnDesignDblClick(Model.Sel);
-          end
-          else if Rows[sel].Kind = rkBool then
-          begin
-            EndEdit(False);
-            if Rows[sel].Value = 'True' then ApplyProp(sel, 'False')
-            else ApplyProp(sel, 'True');
-          end;
-        end;
-      end;
+        RowDblClick(Integer(SendMessageW(hProps, LB_GETCURSEL, 0, 0)));
     ID_DS_PBOOL:
       if Notify = CBN_SELCHANGE then EndEdit(True);
     ID_DS_PEDIT:

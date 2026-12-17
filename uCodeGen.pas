@@ -1170,12 +1170,11 @@ begin
             L(s, c.Name + '_var = tk.BooleanVar(value=True)')
           else
             L(s, c.Name + '_var = tk.BooleanVar(value=False)');
-          if cmd <> '' then
-            L(s, c.Name + ' = tk.Checkbutton(root, text=' + PyStr(c.Caption) + ', variable=' +
-              c.Name + '_var, anchor=''w'', command=' + cmd + ')')
-          else
-            L(s, c.Name + ' = tk.Checkbutton(root, text=' + PyStr(c.Caption) + ', variable=' +
-              c.Name + '_var, anchor=''w'')');
+          L(s, c.Name + ' = tk.Checkbutton(root, text=' + PyStr(c.Caption) + ', variable=' +
+            c.Name + '_var, anchor=''w'')');
+          { CheckedChanged: 클릭(command)이 아니라 변수 변경을 감지해 코드로 바꿔도 불린다 }
+          if c.Handler <> '' then
+            L(s, c.Name + '_var.trace_add(''write'', lambda *a: ' + c.Handler + '())');
         end;
       ckListBox:
         begin
@@ -1196,9 +1195,11 @@ begin
           if GroupFlag(M, i) then L(s, g + ' = tk.IntVar(value=-1)');
           ln := c.Name + ' = tk.Radiobutton(root, text=' + PyStr(c.Caption) + ', variable=' + g + ', value=' +
             IntToStr(RadioIndexInGroup(M, i)) + ', anchor=''w''';
-          if cmd <> '' then ln := ln + ', command=' + cmd;
           L(s, ln + ')');
           if c.Checked then L(s, g + '.set(' + IntToStr(RadioIndexInGroup(M, i)) + ')');
+          { CheckedChanged: 그룹 변수 변경 감지 (초기값 설정 뒤에 연결해 시작 시 불리지 않게) }
+          if c.Handler <> '' then
+            L(s, g + '.trace_add(''write'', lambda *a: ' + c.Handler + '())');
         end;
       ckProgressBar:
         begin
@@ -1374,9 +1375,9 @@ begin
       end;
       if seq <> '' then
         L(s, c.Name + '.bind(' + PyStr(seq) + ', lambda e: ' + hh + '())')
-      else if (evs[j] = 'CheckedChanged') or (evs[j] = 'ValueChanged') then
+      else if evs[j] = 'ValueChanged' then
         L(s, 'try:');
-      if (seq = '') and ((evs[j] = 'CheckedChanged') or (evs[j] = 'ValueChanged')) then
+      if (seq = '') and (evs[j] = 'ValueChanged') then
       begin
         L(s, '    ' + c.Name + '.config(command=lambda: ' + hh + '())');
         L(s, 'except Exception:');
@@ -2926,7 +2927,9 @@ begin
             L(s, '        ' + n + ' = new JCheckBox(' + JStr(c.Caption) + ', true);')
           else
             L(s, '        ' + n + ' = new JCheckBox(' + JStr(c.Caption) + ', false);');
-          if h <> '' then L(s, '        ' + n + '.addActionListener(' + Act(h) + ');');
+          { CheckedChanged: 클릭이 아니라 상태 변경(ItemListener)이라 setSelected 로 바꿔도 불린다 }
+          if h <> '' then
+            L(s, '        ' + n + '.addItemListener(new ItemListener() { public void itemStateChanged(ItemEvent e) { ' + h + '(); } });');
           L(s, '        ' + n + '.setBounds(' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' +
             IntToStr(c.Width) + ', ' + IntToStr(c.Height) + ');');
           PushAdd(n);
@@ -2956,7 +2959,8 @@ begin
           if c.Checked then L(s, '        ' + n + ' = new JRadioButton(' + JStr(c.Caption) + ', true);')
           else L(s, '        ' + n + ' = new JRadioButton(' + JStr(c.Caption) + ', false);');
           L(s, '        bg' + IntToStr(RadioGroupNo(M, i)) + '.add(' + n + ');');
-          if h <> '' then L(s, '        ' + n + '.addActionListener(' + Act(h) + ');');
+          if h <> '' then
+            L(s, '        ' + n + '.addItemListener(new ItemListener() { public void itemStateChanged(ItemEvent e) { ' + h + '(); } });');
           L(s, '        ' + n + '.setBounds(' + IntToStr(c.Left) + ', ' + IntToStr(c.Top) + ', ' +
             IntToStr(c.Width) + ', ' + IntToStr(c.Height) + ');');
           PushAdd(n);
@@ -3161,7 +3165,7 @@ begin
       else if evs[j] = 'ValueChanged' then
         L(s, '        ' + n + '.addChangeListener(new ChangeListener() { public void stateChanged(ChangeEvent e) { ' + hh + '(); } });')
       else if evs[j] = 'CheckedChanged' then
-        L(s, '        ' + n + '.addActionListener(' + Act(hh) + ');');
+        L(s, '        ' + n + '.addItemListener(new ItemListener() { public void itemStateChanged(ItemEvent e) { ' + hh + '(); } });');
     end;
     if not c.Enabled then
     begin
@@ -3272,12 +3276,13 @@ function NetEvent(K: TCompKind): UnicodeString;
 begin
   case K of
     ckEdit, ckMemo, ckRichText: Result := 'TextChanged';
-    ckListBox, ckComboBox, ckListView, ckTabControl: Result := 'SelectedIndexChanged';
+    ckListBox, ckComboBox, ckListView, ckTabControl, ckCheckedListBox:
+      Result := 'SelectedIndexChanged';
     ckTrackBar, ckNumeric: Result := 'ValueChanged';
+    ckCheckBox, ckRadioButton: Result := 'CheckedChanged';
     ckTreeView: Result := 'AfterSelect';
     ckDataGridView: Result := 'SelectionChanged';
     ckMaskedTextBox: Result := 'TextChanged';
-    ckCheckedListBox: Result := 'ItemCheck';
     ckLinkLabel: Result := 'LinkClicked';
     ckMonthCalendar: Result := 'DateChanged';
     ckPictureBox: Result := 'Click';
@@ -3292,10 +3297,8 @@ begin
   if Ev = KindPrimaryEvent(K) then Exit(NetEvent(K));
   if Ev = 'GotFocus' then Result := 'Enter'
   else if Ev = 'LostFocus' then Result := 'Leave'
-  else if (Ev = 'SelectedIndexChanged') and (K = ckTreeView) then Result := 'AfterSelect'
   else if (Ev = 'SelectedIndexChanged') and (K = ckDataGridView) then Result := 'SelectionChanged'
-  else if (Ev = 'CheckedChanged') and (K = ckCheckedListBox) then Result := 'ItemCheck'
-  else Result := Ev;
+  else Result := Ev;   { ItemCheck 등 표준 이름이 곧 WinForms 이벤트 이름 }
 end;
 
 { 틀(GroupBox/Panel) 안에 완전히 들어오는 컴포넌트는 그 틀의 자식으로 만든다 (가장 작은 틀 우선) }

@@ -182,10 +182,11 @@ function KindPrimaryEvent(K: TCompKind): UnicodeString;
 begin
   case K of
     ckEdit, ckMemo, ckRichText, ckMaskedTextBox: Result := 'TextChanged';
-    ckListBox, ckComboBox, ckListView, ckTabControl, ckCheckedListBox: Result := 'SelectedIndexChanged';
+    ckListBox, ckComboBox, ckListView, ckTabControl, ckCheckedListBox, ckTreeView:
+      Result := 'SelectedIndexChanged';
     ckTrackBar, ckNumeric: Result := 'ValueChanged';
     ckCheckBox, ckRadioButton: Result := 'CheckedChanged';
-    ckTreeView, ckDataGridView, ckMonthCalendar: Result := 'Change';
+    ckDataGridView, ckMonthCalendar: Result := 'Change';
   else
     Result := 'Click';
   end;
@@ -208,10 +209,12 @@ begin
   Add('Click');
   Add('DoubleClick');
   if K in [ckEdit, ckMemo, ckRichText, ckMaskedTextBox, ckComboBox] then Add('TextChanged');
-  if K in [ckListBox, ckComboBox, ckListView, ckTabControl, ckCheckedListBox, ckTreeView] then
+  if K in [ckListBox, ckComboBox, ckListView, ckTabControl, ckCheckedListBox] then
     Add('SelectedIndexChanged');
   if K in [ckTrackBar, ckNumeric] then Add('ValueChanged');
-  if K in [ckCheckBox, ckRadioButton, ckCheckedListBox] then Add('CheckedChanged');
+  if K in [ckCheckBox, ckRadioButton] then Add('CheckedChanged');
+  { CheckedListBox 에는 CheckedChanged 가 없고 항목 체크는 ItemCheck 다 (대표 이벤트와 분리) }
+  if K = ckCheckedListBox then Add('ItemCheck');
   Add('KeyDown');
   Add('KeyPress');
   Add('MouseEnter');
@@ -276,7 +279,17 @@ end;
 function CompEventHandler(const C: TComp; const Ev: UnicodeString): UnicodeString;
 begin
   if LowerCase(Ev) = LowerCase(KindPrimaryEvent(C.Kind)) then
-    Result := C.Handler
+  begin
+    Result := C.Handler;
+    { 구버전 파일: TreeView 의 SelectedIndexChanged 가 추가 이벤트로 저장돼 있을 수 있다 }
+    if Result = '' then Result := EventHandlerOf(C.Events, Ev);
+  end
+  else if (C.Kind = ckCheckedListBox) and (LowerCase(Ev) = 'itemcheck') then
+  begin
+    Result := EventHandlerOf(C.Events, Ev);
+    { 구버전 파일: CheckedListBox 의 체크 핸들러가 CheckedChanged 로 저장돼 있을 수 있다 }
+    if Result = '' then Result := EventHandlerOf(C.Events, 'CheckedChanged');
+  end
   else
     Result := EventHandlerOf(C.Events, Ev);
 end;
@@ -284,7 +297,15 @@ end;
 procedure SetCompEventHandler(var C: TComp; const Ev, Handler: UnicodeString);
 begin
   if LowerCase(Ev) = LowerCase(KindPrimaryEvent(C.Kind)) then
-    C.Handler := Trim(Handler)
+  begin
+    C.Handler := Trim(Handler);
+    SetEventHandler(C.Events, Ev, '');   { 구버전 추가 이벤트 표기를 대표 핸들러로 흡수 }
+  end
+  else if (C.Kind = ckCheckedListBox) and (LowerCase(Ev) = 'itemcheck') then
+  begin
+    SetEventHandler(C.Events, 'CheckedChanged', '');
+    SetEventHandler(C.Events, Ev, Handler);
+  end
   else
     SetEventHandler(C.Events, Ev, Handler);
 end;

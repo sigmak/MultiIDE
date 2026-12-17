@@ -2,7 +2,7 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-> **Status: development resumed — stage 16, version 0.16.0**
+> **Status: development resumed — stage 16, version 0.16.1**
 > This project was paused at stage 5 and is now being developed again. It is not a finished product.
 > Please check the known limitations in [11. Current limitations](#11-current-limitations-next-steps) first.
 
@@ -151,7 +151,8 @@ The **Events** tab lists every event the current backend can wire, one row per e
 |---|---|---|---|---|
 | Primary (Click/TextChanged/SelectedIndexChanged/ValueChanged/CheckedChanged/Change) | ● | ● | ● | ● |
 | Click, DoubleClick | ● | ● (MouseListener) | ● (`<Button-1>`, `<Double-Button-1>`) | ◐ notification codes only (Button/CheckBox/Radio/Label/ListBox/ComboBox/TreeView/ListView) |
-| TextChanged, SelectedIndexChanged, ValueChanged, CheckedChanged | ● | ● | ● | ◐ ComboBox `CBN_EDITCHANGE`, TreeView/ListView/TabControl selection, CheckBox/RadioButton click |
+| TextChanged, SelectedIndexChanged, ValueChanged, CheckedChanged | ● | ● | ● | ◐ ComboBox `CBN_EDITCHANGE`, TreeView/ListView/TabControl selection, CheckBox/RadioButton `BN_CLICKED` (programmatic check changes do not fire) |
+| ItemCheck (CheckedListBox only) | ● (`ItemCheck`; selection is the separate `SelectedIndexChanged`) | – | – | – |
 | KeyDown, KeyPress | ● | ● (KeyListener) | ● (`<KeyPress>`, `<Key>`) | – (would need subclassing) |
 | MouseEnter, MouseLeave | ● | ● | ● (`<Enter>`, `<Leave>`) | – |
 | GotFocus, LostFocus | ● (`Enter`/`Leave`) | ● (FocusListener) | ● (`<FocusIn>`, `<FocusOut>`) | ◐ Edit/Memo/RichText/ListBox/ComboBox focus notifications |
@@ -203,7 +204,7 @@ The toolbox shows **only the components the current form's compiler supports**.
 - **Uses the `csc.exe` / `vbc.exe` (.NET Framework 4) included with Windows as-is.** No separate installation is needed (`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\`).
 - Generates WinForms code. **Controls lying completely inside a GroupBox/Panel become real child controls** (positions are converted to relative coordinates automatically), so they move with the frame.
 - Event handlers are `void Button1Click()` (C#) / `Sub Button1Click()` (VB).
-- Events of the .NET-only controls are wired to DataGridView=`SelectionChanged`, MaskedTextBox=`TextChanged`, CheckedListBox=`ItemCheck`, LinkLabel=`LinkClicked`, MonthCalendar=`DateChanged`, PictureBox=`Click`.
+- Primary events of the .NET-only controls are wired to DataGridView=`SelectionChanged`, MaskedTextBox=`TextChanged`, CheckedListBox=`SelectedIndexChanged` (item checking is the separate `ItemCheck` event row), LinkLabel=`LinkClicked`, MonthCalendar=`DateChanged`, PictureBox=`Click`. CheckBox/RadioButton's primary event is the real `CheckedChanged` (not `Click`), and TreeView's is `SelectedIndexChanged` wired to `AfterSelect` (single row, no duplicate). In Java, CheckedChanged uses `ItemListener` and in Python a variable `trace_add`, so programmatic changes fire it too; the Win32 family only sees `BN_CLICKED`.
 - `MIDE:FLAGS=/target:winexe ...` at the top of the source is the GUI program option. Change it to `/target:exe` for a console program.
 
 ### Custom component: adding DLL / OCX / external controls

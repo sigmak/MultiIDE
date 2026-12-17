@@ -2,7 +2,7 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-> **상태: 개발 재개 — 16단계, 버전 0.16.0**
+> **상태: 개발 재개 — 16단계, 버전 0.16.1**
 > 5단계까지 중단됐던 프로젝트를 다시 이어서 개발 중입니다. 완성된 제품은 아닙니다.
 > 알려진 한계는 [11. 현재 한계](#11-현재-한계-다음-단계)를 먼저 확인하세요.
 
@@ -150,7 +150,8 @@ build.bat debug    (디버그)
 |---|---|---|---|---|
 | 대표 이벤트 (Click/TextChanged/SelectedIndexChanged/ValueChanged/CheckedChanged/Change) | ● | ● | ● | ● |
 | Click, DoubleClick | ● | ● (MouseListener) | ● (`<Button-1>`, `<Double-Button-1>`) | ◐ 알림 코드가 있는 종류만 (Button/CheckBox/Radio/Label/ListBox/ComboBox/TreeView/ListView) |
-| TextChanged, SelectedIndexChanged, ValueChanged, CheckedChanged | ● | ● | ● | ◐ ComboBox `CBN_EDITCHANGE`, TreeView/ListView/TabControl 선택, CheckBox/RadioButton 클릭 |
+| TextChanged, SelectedIndexChanged, ValueChanged, CheckedChanged | ● | ● | ● | ◐ ComboBox `CBN_EDITCHANGE`, TreeView/ListView/TabControl 선택, CheckBox/RadioButton `BN_CLICKED` (코드로 체크를 바꿔도 불리지 않음) |
+| ItemCheck (CheckedListBox 전용) | ● (`ItemCheck`, 선택 변경은 별도 `SelectedIndexChanged`) | – | – | – |
 | KeyDown, KeyPress | ● | ● (KeyListener) | ● (`<KeyPress>`, `<Key>`) | – (서브클래싱 필요) |
 | MouseEnter, MouseLeave | ● | ● | ● (`<Enter>`, `<Leave>`) | – |
 | GotFocus, LostFocus | ● (`Enter`/`Leave`) | ● (FocusListener) | ● (`<FocusIn>`, `<FocusOut>`) | ◐ Edit/Memo/RichText/ListBox/ComboBox 포커스 알림 |
@@ -202,7 +203,7 @@ GroupBox, Panel, ProgressBar, DateTimePicker, Custom은 컴포넌트 이벤트�
 - **Windows에 기본 포함된 `csc.exe` / `vbc.exe`(.NET Framework 4)를 그대로 씁니다.** 별도 설치가 필요 없습니다(`C:\Windows\Microsoft.NET\Framework64\v4.0.30319\`).
 - WinForms 코드를 생성합니다. **GroupBox/Panel 안에 완전히 들어오는 컨트롤은 실제 자식 컨트롤**이 되어(위치는 자동으로 상대 좌표로 변환) 틀을 옮기면 같이 움직입니다.
 - 이벤트 핸들러는 `void Button1Click()` (C#) / `Sub Button1Click()` (VB) 형식입니다.
-- .NET 전용 컨트롤의 이벤트는 DataGridView=`SelectionChanged`, MaskedTextBox=`TextChanged`, CheckedListBox=`ItemCheck`, LinkLabel=`LinkClicked`, MonthCalendar=`DateChanged`, PictureBox=`Click`에 연결됩니다.
+- .NET 전용 컨트롤의 대표 이벤트는 DataGridView=`SelectionChanged`, MaskedTextBox=`TextChanged`, CheckedListBox=`SelectedIndexChanged`(항목 체크는 별도 `ItemCheck` 이벤트 행), LinkLabel=`LinkClicked`, MonthCalendar=`DateChanged`, PictureBox=`Click`에 연결됩니다. CheckBox/RadioButton의 대표 이벤트는 `Click`이 아닌 실제 `CheckedChanged`이고, TreeView의 대표 이벤트는 `AfterSelect`에 연결되는 `SelectedIndexChanged` 하나뿐입니다(중복 행 없음). Java는 `ItemListener`, Python은 변수 `trace_add`를 써서 코드로 체크를 바꿔도 불리고, Win32 계열은 `BN_CLICKED`만 봅니다.
 - 소스 맨 위 `MIDE:FLAGS=/target:winexe ...`가 GUI 프로그램 옵션입니다. 콘솔 프로그램으로 바꾸려면 `/target:exe`로 고치세요.
 
 ### Custom 컴포넌트: DLL / OCX / 외부 컨트롤 추가
