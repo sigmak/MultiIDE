@@ -32,7 +32,8 @@ function FindSearchFlags(const Opt: TFindOptions): Integer;
 { 검색 대상 범위 계획. Attempt 0 은 현재 선택 위치에서 문서 끝(또는 처음)
   방향, Attempt 1 은 반대쪽 끝에서 순환하는 범위다.
   뒤로 찾기는 TargetStart > TargetEnd 인 범위로 표현한다(Scintilla 규칙).
-  범위가 비어 있으면 False }
+  시작과 끝이 같은 빈 범위도 True 다. 문서 끝(또는 빈 문서)에서
+  빈 문자열과 일치하는 정규식(^, x* 등)을 찾을 수 있어야 하기 때문이다 }
 function FindPlan(DocLen, SelStart, SelEnd: Integer; Forward: Boolean;
   Attempt: Integer; out TargetStart, TargetEnd: Integer): Boolean;
 
@@ -105,7 +106,7 @@ begin
       TargetEnd := 0;
     end;
   end;
-  Result := TargetStart <> TargetEnd;
+  Result := True;
 end;
 
 function FindAdvanceAfterReplace(MatchStart, MatchLen,

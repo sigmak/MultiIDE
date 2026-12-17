@@ -9,7 +9,7 @@ uses
 
 const
   APP_NAME = 'MultiIDE';
-  APP_VERSION = '0.12.1';
+  APP_VERSION = '0.12.2';
 
 function BuildDateStr: UnicodeString;
 function CompilerStr: UnicodeString;

@@ -73,7 +73,7 @@ type
     CodePage: Integer;         { 65001 = UTF-8, 그 외 = ANSI }
     Bom: Boolean;
     Modified: Boolean;
-    CaretPos, TopLine: Integer;
+    CaretPos, SelStartPos, SelEndPos, TopLine: Integer;
     Kind: Integer;             { 0 = 코드, 1 = 폼 디자이너(.mfm) }
     Form: TFormModel;
     CodePath: UnicodeString;   { 폼에 대응하는 소스 파일 }
@@ -190,6 +190,12 @@ var
   LastFindText: UnicodeString;          { 대화상자 없이 F3 로 찾을 때 사용 }
   LastReplaceText: UnicodeString;
   LastFindOpt: TFindOptions;
+  { 빈 문자열과 일치하는 정규식(^, x* 등)을 찾은 위치. 다음 F3 에서
+    같은 빈 일치를 다시 찾지 않고 한 문자 뒤부터 찾게 한다 }
+  LastEmptyFindDoc: Pointer = nil;
+  LastEmptyFindPos: LRESULT = -1;
+  LastEmptyFindText: UnicodeString;
+  LastEmptyFindOpt: TFindOptions;
 
 function S(X: Integer): Integer;
 begin
@@ -437,6 +443,8 @@ begin
   if (Cur >= 0) and (Cur <= High(Docs)) and (Docs[Cur].Kind = 0) then
   begin
     Docs[Cur].CaretPos := Sci(hSci, SCI_GETCURRENTPOS);
+    Docs[Cur].SelStartPos := Sci(hSci, SCI_GETSELECTIONSTART);
+    Docs[Cur].SelEndPos := Sci(hSci, SCI_GETSELECTIONEND);
     Docs[Cur].TopLine := Sci(hSci, SCI_GETFIRSTVISIBLELINE);
     { 편집으로 줄이 밀렸을 수 있어 마커 위치를 문서 북마크에 되읽는다 }
     SyncBookmarksFromEditor;
@@ -465,7 +473,12 @@ begin
       Sci(hSci, SCI_SETDOCPOINTER, 0, LPARAM(Docs[Idx].SciDoc));
       Sci(hSci, SCI_SETCODEPAGE, Docs[Idx].CodePage);
       ApplyStyles(Docs[Idx].Prof);
-      Sci(hSci, SCI_SETSEL, Docs[Idx].CaretPos, Docs[Idx].CaretPos);
+      { 선택 영역과 캐럿 방향까지 복원한다 (탭 전환 후 바꾸기가
+        선택 일치를 잃지 않게) }
+      if Docs[Idx].CaretPos <= Docs[Idx].SelStartPos then
+        Sci(hSci, SCI_SETSEL, Docs[Idx].SelEndPos, Docs[Idx].CaretPos)
+      else
+        Sci(hSci, SCI_SETSEL, Docs[Idx].SelStartPos, Docs[Idx].CaretPos);
       Sci(hSci, SCI_SETFIRSTVISIBLELINE, Docs[Idx].TopLine);
     end;
     SendMessageW(hTab, TCM_SETCURSEL, Idx, 0);
@@ -717,6 +730,9 @@ begin
       if pos0 > len then pos0 := len;
       Sci(hSci, SCI_GOTOPOS, pos0);
       Sci(hSci, SCI_SETFIRSTVISIBLELINE, top0);
+      { 전체 텍스트 교체로 지워진 북마크 마커를 문서 목록에서 되살린다.
+        안 그러면 탭을 떠날 때 빈 마커를 되읽어 북마크가 사라진다 }
+      RefreshBookmarkMarkers;
     end;
     ActivateDoc(prev);
     Exit(True);
@@ -3512,6 +3528,19 @@ begin
   SetWindowTextW(hCombo, PWideChar(CurrentText));
 end;
 
+{ 포커스가 창 자체나 그 자식(콤보박스의 편집 부분 등)에 있는지.
+  콤보박스는 포커스가 편집 자식 창으로 가므로 GetFocus 와 콤보 핸들을
+  직접 비교하면 입력 중인데도 포커스가 없는 것으로 판단한다 }
+function FocusInWindow(h: HWND): Boolean;
+var
+  f: HWND;
+begin
+  Result := False;
+  if h = 0 then Exit;
+  f := GetFocus;
+  Result := (f = h) or ((f <> 0) and Boolean(IsChild(h, f)));
+end;
+
 { 마지막 찾기/바꾸기 문자열을 기록에 남기고 ide.ini 에 저장한다 }
 procedure RecordFindTexts;
 var
@@ -3533,9 +3562,9 @@ begin
   if not changed then Exit;
   SaveFindHistory;
   { 입력 중인 콤보를 다시 채우면 편집 위치가 튀므로, 포커스가 없을 때만 갱신 }
-  if (hFindCombo <> 0) and (GetFocus <> hFindCombo) then
+  if (hFindCombo <> 0) and not FocusInWindow(hFindCombo) then
     FillHistoryCombo(hFindCombo, FindHistory, LastFindText);
-  if (hReplCombo <> 0) and (GetFocus <> hReplCombo) then
+  if (hReplCombo <> 0) and not FocusInWindow(hReplCombo) then
     FillHistoryCombo(hReplCombo, ReplaceHistory, LastReplaceText);
 end;
 
@@ -3572,6 +3601,45 @@ begin
   end;
 end;
 
+{ 정규식 이전 찾기. Scintilla 정규식 검색은 대상 범위를 거꾸로 줘도
+  항상 정방향으로 찾아 범위 안 첫 일치를 돌려주므로, 처음부터
+  LimitPos 앞까지 정방향으로 훑어 마지막 일치를 고른다.
+  IncludeAtLimit 이면 LimitPos 에서의 빈 일치(문서 끝 순환용)도 포함한다 }
+function SciFindRegexBackward(const Needle: RawByteString; Flags: Integer;
+  LimitPos: LRESULT; IncludeAtLimit: Boolean;
+  out MatchStart, MatchEnd: LRESULT): Boolean;
+var
+  pos, ms, me: LRESULT;
+  guard: Integer;
+begin
+  Result := False;
+  MatchStart := -1;
+  MatchEnd := -1;
+  pos := 0;
+  guard := 0;
+  while guard < 1000000 do
+  begin
+    Inc(guard);
+    if pos > LimitPos then Break;
+    if not SciFindInRange(Needle, Flags, pos, LimitPos, ms, me) then Break;
+    if me > LimitPos then Break;
+    if (ms < LimitPos) or IncludeAtLimit then
+    begin
+      MatchStart := ms;
+      MatchEnd := me;
+      Result := True;
+    end;
+    if me > ms then
+      pos := me
+    else
+    begin
+      { 빈 일치: 다음 문자 위치로 전진해 무한 반복을 막는다 }
+      pos := Sci(hSci, SCI_POSITIONAFTER, me);
+      if pos <= me then pos := me + 1;
+    end;
+  end;
+end;
+
 procedure SelectMatch(MatchStart, MatchEnd: LRESULT);
 begin
   Sci(hSci, SCI_SETSEL, MatchStart, MatchEnd);
@@ -3582,7 +3650,8 @@ function DoFind(Forward: Boolean): Boolean;
 var
   needle: RawByteString;
   flags, attempt, ts, te: Integer;
-  docLen, selStart, selEnd, ms, me: LRESULT;
+  docLen, selStart, selEnd, planStart, planEnd, ms, me: LRESULT;
+  found, skipEmpty: Boolean;
 begin
   Result := False;
   ReadFindState;
@@ -3607,13 +3676,55 @@ begin
   docLen := Sci(hSci, SCI_GETLENGTH);
   selStart := Sci(hSci, SCI_GETSELECTIONSTART);
   selEnd := Sci(hSci, SCI_GETSELECTIONEND);
+  planStart := selStart;
+  planEnd := selEnd;
+  { 직전에 찾은 빈 일치(^, x* 등) 위치에 그대로 있으면, 같은 위치를
+    다시 찾지 않게 한 문자 뒤부터 찾는다 }
+  skipEmpty := Forward and (selStart = selEnd) and
+    (LastEmptyFindPos = selStart) and
+    (LastEmptyFindDoc = Docs[Cur].SciDoc) and
+    (LastEmptyFindText = LastFindText) and
+    (LastEmptyFindOpt.MatchCase = LastFindOpt.MatchCase) and
+    (LastEmptyFindOpt.WholeWord = LastFindOpt.WholeWord) and
+    (LastEmptyFindOpt.Regex = LastFindOpt.Regex);
+  if skipEmpty then
+  begin
+    planEnd := Sci(hSci, SCI_POSITIONAFTER, selEnd);
+    if planEnd <= selEnd then planEnd := selEnd + 1;
+    if planEnd > docLen then planEnd := docLen;
+    planStart := planEnd;
+  end;
   for attempt := 0 to 1 do
   begin
-    if not FindPlan(Integer(docLen), Integer(selStart), Integer(selEnd),
-      Forward, attempt, ts, te) then
+    { 문서 끝의 빈 일치를 건너뛸 때는 더 전진할 곳이 없어 바로 순환한다 }
+    if (attempt = 0) and skipEmpty and (selEnd >= docLen) then
       Continue;
-    if SciFindInRange(needle, flags, ts, te, ms, me) then
+    if (not Forward) and LastFindOpt.Regex then
     begin
+      { 정규식은 역방향 대상 범위가 동작하지 않아 따로 훑는다 }
+      if attempt = 0 then
+        found := SciFindRegexBackward(needle, flags, selStart, False, ms, me)
+      else
+        found := SciFindRegexBackward(needle, flags, docLen, True, ms, me);
+    end
+    else
+    begin
+      if not FindPlan(Integer(docLen), Integer(planStart), Integer(planEnd),
+        Forward, attempt, ts, te) then
+        Continue;
+      found := SciFindInRange(needle, flags, ts, te, ms, me);
+    end;
+    if found then
+    begin
+      if ms = me then
+      begin
+        LastEmptyFindDoc := Docs[Cur].SciDoc;
+        LastEmptyFindPos := ms;
+        LastEmptyFindText := LastFindText;
+        LastEmptyFindOpt := LastFindOpt;
+      end
+      else
+        LastEmptyFindPos := -1;
       SelectMatch(ms, me);
       if attempt = 1 then
       begin
@@ -3630,6 +3741,7 @@ begin
       Exit(True);
     end;
   end;
+  LastEmptyFindPos := -1;
   if LastFindOpt.Regex then
     SetFindStatus('찾을 수 없습니다: ' + LastFindText +
       ' (정규식이 잘못됐을 수도 있습니다)')
@@ -3682,6 +3794,17 @@ begin
     newEnd := ReplaceTargetRange(ms, me, repl, LastFindOpt.Regex);
     InvalidateCompCache;
     Sci(hSci, SCI_SETSEL, newEnd, newEnd);
+    if ms = me then
+    begin
+      { 빈 일치를 바꾼 직후에는 삽입 위치 바로 뒤의 빈 일치를
+        다음 일치로 다시 찾지 않게 표시해 둔다 }
+      LastEmptyFindDoc := Docs[Cur].SciDoc;
+      LastEmptyFindPos := newEnd;
+      LastEmptyFindText := LastFindText;
+      LastEmptyFindOpt := LastFindOpt;
+    end
+    else
+      LastEmptyFindPos := -1;
     if not DoFind(True) then
       SetFindStatus('바꿨습니다. 더 이상 찾을 수 없습니다: ' + LastFindText);
   end
@@ -3716,6 +3839,7 @@ begin
     Exit;
   end;
   flags := FindSearchFlags(LastFindOpt);
+  LastEmptyFindPos := -1;   { 문서가 바뀌므로 빈 일치 위치 표시는 버린다 }
   pos := 0;
   count := 0;
   lastEnd := -1;
@@ -3838,7 +3962,10 @@ begin
     if Forward then
       SetStatus(0, '  처음 북마크로 돌아감: 줄 ' + IntToStr(line))
     else
-      SetStatus(0, '  마지막 북마크로 돌아감: 줄 ' + IntToStr(line));
+      SetStatus(0, '  마지막 북마크로 돌아감: 줄 ' + IntToStr(line))
+  else if line = curLine then
+    { 북마크가 현재 줄 하나뿐이면 이동이 없어 안내가 필요하다 }
+    SetStatus(0, '  북마크가 이 줄 하나뿐입니다: 줄 ' + IntToStr(line));
 end;
 
 procedure ClearBookmarksCmd;
@@ -3846,6 +3973,8 @@ var
   n: Integer;
 begin
   if not EditorReadyForFind(True) then Exit;
+  { 편집으로 사라진 북마크까지 세지 않게 마커 위치를 먼저 되읽는다 }
+  SyncBookmarksFromEditor;
   n := Length(Docs[Cur].Bookmarks);
   SetLength(Docs[Cur].Bookmarks, 0);
   RefreshBookmarkMarkers;
@@ -3981,14 +4110,17 @@ end;
 procedure ShowFindDialog(ReplaceFocus: Boolean);
 var
   sel: UnicodeString;
+  existed, focusInDlg: Boolean;
 begin
   if not EditorReadyForFind(True) then Exit;
+  existed := hFindDlg <> 0;
+  focusInDlg := existed and FocusInWindow(hFindDlg);
   EnsureFindDialog;
   if hFindDlg = 0 then Exit;
-  { 대화상자에서 입력 중일 때 다시 열면 입력 내용을 유지한다 }
-  if (GetFocus = hFindCombo) or (GetFocus = hReplCombo) then
-    ReadFindState
-  else
+  { 이미 만든 대화상자면 입력해 둔 내용/옵션을 먼저 읽어 유지한다.
+    포커스가 편집기에 있을 때만 선택 텍스트를 찾을 내용으로 삼는다 }
+  if existed then ReadFindState;
+  if not focusInDlg then
   begin
     sel := SelectedEditorText;
     if sel <> '' then LastFindText := sel;
@@ -4118,6 +4250,14 @@ begin
     MkDlgChild(hGotoDlg, 'BUTTON', '취소',
       BS_PUSHBUTTON or WS_TABSTOP, IDC_GOTO_CANCEL, 212, 40, 62, 26);
   end;
+  { 대화상자에서 입력 중일 때 Ctrl+G 를 다시 누르면 입력값을 지우지 않는다 }
+  if Boolean(IsWindowVisible(hGotoDlg)) and FocusInWindow(hGotoDlg) then
+  begin
+    SetForegroundWindow(hGotoDlg);
+    SetFocus(hGotoEdit);
+    SendMessageW(hGotoEdit, EM_SETSEL, 0, -1);
+    Exit;
+  end;
   curLine := Integer(Sci(hSci, SCI_LINEFROMPOSITION,
     Sci(hSci, SCI_GETCURRENTPOS))) + 1;
   lineCount := Integer(Sci(hSci, SCI_GETLINECOUNT));
@@ -4166,7 +4306,7 @@ begin
   AddItem(m, IDM_FIND, '찾기(&F)...' + #9 + 'Ctrl+F');
   AddItem(m, IDM_REPLACE, '바꾸기(&H)...' + #9 + 'Ctrl+H');
   AddItem(m, IDM_FINDNEXT, '다음 찾기(&N)' + #9 + 'F3');
-  AddItem(m, IDM_FINDPREV, '이전 찾기(&P)' + #9 + 'Shift+F3');
+  AddItem(m, IDM_FINDPREV, '이전 찾기(&V)' + #9 + 'Shift+F3');
   AddItem(m, IDM_GOTOLINE, '줄 이동(&G)...' + #9 + 'Ctrl+G');
   AppendMenuW(m, MF_SEPARATOR, 0, nil);
   AddItem(m, IDM_BM_TOGGLE, '북마크 설정/해제(&M)' + #9 + 'Alt+F2');
