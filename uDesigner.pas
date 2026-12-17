@@ -32,6 +32,933 @@ procedure ShowDesigner(Visible: Boolean);
 procedure LayoutDesigner(X, Y, W, H: Integer);
 function DesignerCommand(Id, Notify: Integer): Boolean;
 procedure DesignerDrawItem(dis: PDrawItemStruct);
+procedure DesignerUndo;
+procedure DesignerRedo;
+procedure DesignerDeleteSelected;
+procedure DesignerCopy;
+procedure DesignerCut;
+procedure DesignerPaste;
+procedure DesignerDuplicate;
+procedure DesignerSelectAll;
+procedure DesignerRefresh;
+procedure DesignerFocus;
+procedure DesignerEndEdit(Apply: Boolean);
+
+implementation
+
+uses
+  SysUtils, uCodeGen;
+
+type
+  TDragMode = (dmNone, dmMove, dmResize, dmFormResize, dmBand);
+
+  TRowKind = (rkNormal, rkHeader, rkReadOnly, rkBool);
+
+  TPropRow = record
+    Key, Lbl, Value, Desc: UnicodeString;
+    Kind: TRowKind;
+  end;
+
+const
+  CLS_SURFACE = 'MIDEDesignSurface';
+  CLS_TABS = 'MIDEPropTabs';
+  CLEARTYPE_Q = 5;
+  GRID = 8;
+
+var
+  Model: TFormModel = nil;
+  Dpi: Integer = 96;
+  hParentWnd, hTool, hSurface, hProps, hPEdit, hPBool, hDesc, hObj, hTabs: HWND;
+  PropTab: Integer = 0;                     { 0 = 속성, 1 = 이벤트 }
+  ObjSig: UnicodeString = '';
+  DesignFont: HFONT = 0;
+  FUIFont: HFONT = 0;
+  FUIFontBold: HFONT = 0;                   { 카테고리 헤더용 볼드 글꼴 }
+  ToolKinds: array of TCompKind;
+  ToolBackend: UnicodeString = '#';
+  ToolSel: Integer = 0;                     { 0 = 포인터, 1.. = 컴포넌트 종류+1 }
+  Rows: array of TPropRow;
+  EditRow: Integer = -1;
+  OldEditProc: Pointer = nil;
+
+  DragMode: TDragMode = dmNone;
+  DragHandle: Integer = -1;
+  DragIdx: Integer = -1;
+  DragStartX, DragStartY: Integer;           { 단위(96dpi) 좌표 }
+  DragL, DragT, DragW, DragH: Integer;
+  DragMoved: Boolean = False;
+  DragPos: array of TPoint;
+  BandOn: Boolean = False;
+  BandX0, BandY0, BandX1, BandY1: Integer;
+  PasteN: Integer = 0;
+
+function S(X: Integer): Integer;
+begin
+  Result := MulDiv(X, Dpi, 96);
+end;
+
+function Un(X: Integer): Integer;
+begin
+  Result := MulDiv(X, 96, Dpi);
+end;
+
+function SnapV(V: Integer): Integer;
+begin
+  if V < 0 then Exit(0);
+  Result := ((V + GRID div 2) div GRID) * GRID;
+end;
+
+
+{ ---------------------------------------------------------------- 현대적 GDI 도우미 }
+
+const
+  C_NONE   = $FFFFFFFF;
+  C_BLUE   = $00D77800;     { RGB(0,120,215) }
+  C_DARK   = $00404040;
+  C_GRAY   = $00808080;
+  C_LGRAY  = $00E1E1E1;
+  C_WHITE  = $00FFFFFF;
+  C_GREEN  = $003E8910;
+  C_ORANGE = $000075D6;
+
+{ 사각형 / 둥근 사각형. Fill, Line 에 C_NONE 을 주면 채우기 / 테두리를 생략한다. }
+procedure GBox(dc: HDC; L, T, R, B: Integer; Fill, Line: COLORREF; Rad: Integer);
+var
+  pen, br, op, ob: HGDIOBJ;
+begin
+  if Line = C_NONE then pen := CreatePen(PS_NULL, 0, 0)
+  else pen := CreatePen(PS_SOLID, 1, Line);
+  if Fill = C_NONE then br := GetStockObject(NULL_BRUSH)
+  else br := CreateSolidBrush(Fill);
+  op := SelectObject(dc, pen);
+  ob := SelectObject(dc, br);
+  if Rad > 0 then RoundRect(dc, L, T, R, B, Rad, Rad)
+  else Rectangle(dc, L, T, R, B);
+  SelectObject(dc, ob);
+  SelectObject(dc, op);
+  DeleteObject(pen);
+  if Fill <> C_NONE then DeleteObject(br);
+end;
+
+procedure GEll(dc: HDC; L, T, R, B: Integer; Fill, Line: COLORREF);
+var
+  pen, br, op, ob: HGDIOBJ;
+begin
+  if Line = C_NONE then pen := CreatePen(PS_NULL, 0, 0)
+  else pen := CreatePen(PS_SOLID, 1, Line);
+  if Fill = C_NONE then br := GetStockObject(NULL_BRUSH)
+  else br := CreateSolidBrush(Fill);
+  op := SelectObject(dc, pen);
+  ob := SelectObject(dc, br);
+  Ellipse(dc, L, T, R, B);
+  SelectObject(dc, ob);
+  SelectObject(dc, op);
+  DeleteObject(pen);
+  if Fill <> C_NONE then DeleteObject(br);
+end;
+
+procedure GLine(dc: HDC; X1, Y1, X2, Y2: Integer; Col: COLORREF; W: Integer);
+var
+  pen, op: HGDIOBJ;
+begin
+  if W < 1 then W := 1;
+  pen := CreatePen(PS_SOLID, W, Col);
+  op := SelectObject(dc, pen);
+  MoveToEx(dc, X1, Y1, nil);
+  LineTo(dc, X2, Y2);
+  SelectObject(dc, op);
+  DeleteObject(pen);
+end;
+
+{ 작은 꺾쇠(쉐브론). Dir: 0 아래, 1 오른쪽, 2 위 }
+procedure GChevron(dc: HDC; CX, CY, Sz, Dir: Integer; Col: COLORREF);
+var
+  w: Integer;
+begin
+  w := S(1);
+  if w < 1 then w := 1;
+  case Dir of
+    0:
+      begin
+        GLine(dc, CX - Sz, CY - Sz div 2, CX, CY + Sz div 2 + 1, Col, w);
+        GLine(dc, CX, CY + Sz div 2 + 1, CX + Sz + 1, CY - Sz div 2 - 1, Col, w);
+      end;
+    1:
+      begin
+        GLine(dc, CX - Sz div 2, CY - Sz, CX + Sz div 2 + 1, CY, Col, w);
+        GLine(dc, CX + Sz div 2 + 1, CY, CX - Sz div 2 - 1, CY + Sz + 1, Col, w);
+      end;
+  else
+    begin
+      GLine(dc, CX - Sz, CY + Sz div 2, CX, CY - Sz div 2 - 1, Col, w);
+      GLine(dc, CX, CY - Sz div 2 - 1, CX + Sz + 1, CY + Sz div 2 + 1, Col, w);
+    end;
+  end;
+end;
+
+{ 도구상자 아이콘 (GDI 로 직접 그림, 16x16 격자를 Sz 픽셀로 확대). Kind < 0 이면 포인터. }
+procedure DrawKindIcon(dc: HDC; Kind, X, Y, Sz: Integer);
+  function Q(V: Integer): Integer;
+  begin
+    Result := MulDiv(V, Sz, 16);
+  end;
+var
+  w, k: Integer;
+  rt: TRect;
+  t: UnicodeString;
+begin
+  w := S(1);
+  if w < 1 then w := 1;
+  if Kind < 0 then
+  begin
+    GLine(dc, X + Q(4), Y + Q(2), X + Q(4), Y + Q(13), C_BLUE, w * 2);
+    GLine(dc, X + Q(4), Y + Q(2), X + Q(12), Y + Q(10), C_BLUE, w * 2);
+    GLine(dc, X + Q(4), Y + Q(13), X + Q(7), Y + Q(10), C_BLUE, w * 2);
+    GLine(dc, X + Q(7), Y + Q(10), X + Q(12), Y + Q(10), C_BLUE, w * 2);
+    GLine(dc, X + Q(8), Y + Q(11), X + Q(10), Y + Q(15), C_BLUE, w * 2);
+    Exit;
+  end;
+  rt.Left := X;
+  rt.Top := Y;
+  rt.Right := X + Sz;
+  rt.Bottom := Y + Sz;
+  case TCompKind(Kind) of
+    ckButton:
+      begin
+        GBox(dc, X + Q(1), Y + Q(4), X + Q(15), Y + Q(13), RGB(243, 243, 243), C_GRAY, Q(4));
+        GLine(dc, X + Q(5), Y + Q(8), X + Q(11), Y + Q(8), C_GRAY, w);
+      end;
+    ckLabel:
+      begin
+        t := 'A';
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, C_DARK);
+        DrawTextW(dc, PWideChar(t), 1, rt, DT_SINGLELINE or DT_CENTER or DT_VCENTER or DT_NOPREFIX);
+      end;
+    ckEdit:
+      begin
+        GBox(dc, X + Q(1), Y + Q(4), X + Q(15), Y + Q(13), C_WHITE, C_GRAY, 0);
+        GLine(dc, X + Q(4), Y + Q(6), X + Q(4), Y + Q(11), C_BLUE, w);
+        GLine(dc, X + Q(7), Y + Q(8), X + Q(12), Y + Q(8), C_GRAY, w);
+      end;
+    ckMemo:
+      begin
+        GBox(dc, X + Q(2), Y + Q(2), X + Q(14), Y + Q(14), C_WHITE, C_GRAY, 0);
+        GLine(dc, X + Q(4), Y + Q(5), X + Q(12), Y + Q(5), C_GRAY, w);
+        GLine(dc, X + Q(4), Y + Q(8), X + Q(12), Y + Q(8), C_GRAY, w);
+        GLine(dc, X + Q(4), Y + Q(11), X + Q(9), Y + Q(11), C_GRAY, w);
+      end;
+    ckCheckBox:
+      begin
+        GBox(dc, X + Q(2), Y + Q(2), X + Q(14), Y + Q(14), C_WHITE, C_BLUE, Q(3));
+        GLine(dc, X + Q(4), Y + Q(8), X + Q(7), Y + Q(11), C_BLUE, w * 2);
+        GLine(dc, X + Q(7), Y + Q(11), X + Q(12), Y + Q(5), C_BLUE, w * 2);
+      end;
+    ckListBox:
+      begin
+        GBox(dc, X + Q(2), Y + Q(2), X + Q(14), Y + Q(14), C_WHITE, C_GRAY, 0);
+        GBox(dc, X + Q(3), Y + Q(3), X + Q(13), Y + Q(6), C_BLUE, C_BLUE, 0);
+        GLine(dc, X + Q(4), Y + Q(9), X + Q(12), Y + Q(9), C_GRAY, w);
+        GLine(dc, X + Q(4), Y + Q(12), X + Q(12), Y + Q(12), C_GRAY, w);
+      end;
+    ckComboBox:
+      begin
+        GBox(dc, X + Q(1), Y + Q(4), X + Q(15), Y + Q(13), C_WHITE, C_GRAY, 0);
+        GLine(dc, X + Q(3), Y + Q(8), X + Q(8), Y + Q(8), C_GRAY, w);
+        GChevron(dc, X + Q(12), Y + Q(8), Q(2), 0, C_BLUE);
+      end;
+    ckGroupBox:
+      begin
+        GBox(dc, X + Q(2), Y + Q(4), X + Q(14), Y + Q(14), C_NONE, C_GRAY, Q(3));
+        GLine(dc, X + Q(4), Y + Q(4), X + Q(8), Y + Q(4), C_BLUE, w * 2);
+      end;
+    ckPanel:
+      GBox(dc, X + Q(2), Y + Q(3), X + Q(14), Y + Q(13), RGB(232, 240, 250), C_GRAY, 0);
+    ckRadioButton:
+      begin
+        GEll(dc, X + Q(2), Y + Q(2), X + Q(14), Y + Q(14), C_WHITE, C_BLUE);
+        GEll(dc, X + Q(5), Y + Q(5), X + Q(11), Y + Q(11), C_BLUE, C_BLUE);
+      end;
+    ckProgressBar:
+      begin
+        GBox(dc, X + Q(1), Y + Q(6), X + Q(15), Y + Q(11), C_WHITE, C_GRAY, Q(2));
+        GBox(dc, X + Q(2), Y + Q(7), X + Q(9), Y + Q(10), C_GREEN, C_GREEN, 0);
+      end;
+    ckTrackBar:
+      begin
+        GLine(dc, X + Q(2), Y + Q(8), X + Q(14), Y + Q(8), C_GRAY, w * 2);
+        GBox(dc, X + Q(6), Y + Q(4), X + Q(10), Y + Q(13), C_BLUE, C_BLUE, Q(2));
+      end;
+    ckTreeView:
+      begin
+        GLine(dc, X + Q(4), Y + Q(3), X + Q(4), Y + Q(13), C_GRAY, w);
+        GLine(dc, X + Q(4), Y + Q(4), X + Q(8), Y + Q(4), C_GRAY, w);
+        GLine(dc, X + Q(4), Y + Q(8), X + Q(8), Y + Q(8), C_GRAY, w);
+        GLine(dc, X + Q(4), Y + Q(12), X + Q(8), Y + Q(12), C_GRAY, w);
+        GBox(dc, X + Q(8), Y + Q(2), X + Q(14), Y + Q(6), C_BLUE, C_BLUE, 0);
+        GLine(dc, X + Q(9), Y + Q(8), X + Q(14), Y + Q(8), C_GRAY, w);
+        GLine(dc, X + Q(9), Y + Q(12), X + Q(14), Y + Q(12), C_GRAY, w);
+      end;
+    ckListView:
+      begin
+        GBox(dc, X + Q(1), Y + Q(3), X + Q(15), Y + Q(14), C_WHITE, C_GRAY, 0);
+        GBox(dc, X + Q(1), Y + Q(3), X + Q(15), Y + Q(6), C_LGRAY, C_GRAY, 0);
+        GLine(dc, X + Q(6), Y + Q(3), X + Q(6), Y + Q(14), C_GRAY, w);
+        GLine(dc, X + Q(2), Y + Q(9), X + Q(14), Y + Q(9), C_LGRAY, w);
+        GLine(dc, X + Q(2), Y + Q(12), X + Q(14), Y + Q(12), C_LGRAY, w);
+      end;
+    ckTabControl:
+      begin
+        GBox(dc, X + Q(1), Y + Q(6), X + Q(15), Y + Q(14), C_WHITE, C_GRAY, 0);
+        GBox(dc, X + Q(2), Y + Q(3), X + Q(7), Y + Q(7), C_WHITE, C_GRAY, 0);
+        GLine(dc, X + Q(3), Y + Q(6), X + Q(6), Y + Q(6), C_WHITE, w);
+        GLine(dc, X + Q(8), Y + Q(5), X + Q(13), Y + Q(5), C_GRAY, w);
+      end;
+    ckDateTime, ckMonthCalendar:
+      begin
+        GBox(dc, X + Q(2), Y + Q(3), X + Q(14), Y + Q(14), C_WHITE, C_GRAY, Q(2));
+        GBox(dc, X + Q(2), Y + Q(3), X + Q(14), Y + Q(6), C_BLUE, C_BLUE, 0);
+        for k := 0 to 2 do
+          GBox(dc, X + Q(4 + k * 3), Y + Q(8), X + Q(6 + k * 3), Y + Q(10), C_GRAY, C_GRAY, 0);
+        for k := 0 to 2 do
+          GBox(dc, X + Q(4 + k * 3), Y + Q(11), X + Q(6 + k * 3), Y + Q(13), C_LGRAY, C_LGRAY, 0);
+      end;
+    ckNumeric:
+      begin
+        GBox(dc, X + Q(1), Y + Q(4), X + Q(15), Y + Q(13), C_WHITE, C_GRAY, 0);
+        GLine(dc, X + Q(10), Y + Q(5), X + Q(10), Y + Q(12), C_LGRAY, w);
+        GChevron(dc, X + Q(12), Y + Q(7), Q(1), 2, C_BLUE);
+        GChevron(dc, X + Q(12), Y + Q(10), Q(1), 0, C_BLUE);
+        GLine(dc, X + Q(3), Y + Q(8), X + Q(8), Y + Q(8), C_GRAY, w);
+      end;
+    ckRichText:
+      begin
+        GBox(dc, X + Q(2), Y + Q(2), X + Q(14), Y + Q(14), C_WHITE, C_GRAY, 0);
+        GLine(dc, X + Q(4), Y + Q(5), X + Q(10), Y + Q(5), C_BLUE, w * 2);
+        GLine(dc, X + Q(4), Y + Q(8), X + Q(12), Y + Q(8), C_GRAY, w);
+        GLine(dc, X + Q(4), Y + Q(11), X + Q(9), Y + Q(11), C_ORANGE, w * 2);
+      end;
+    ckDataGridView:
+      begin
+        GBox(dc, X + Q(1), Y + Q(2), X + Q(15), Y + Q(14), C_WHITE, C_GRAY, 0);
+        GBox(dc, X + Q(1), Y + Q(2), X + Q(15), Y + Q(5), C_LGRAY, C_GRAY, 0);
+        GLine(dc, X + Q(6), Y + Q(2), X + Q(6), Y + Q(14), C_GRAY, w);
+        GLine(dc, X + Q(11), Y + Q(2), X + Q(11), Y + Q(14), C_GRAY, w);
+        GLine(dc, X + Q(1), Y + Q(8), X + Q(15), Y + Q(8), C_GRAY, w);
+        GLine(dc, X + Q(1), Y + Q(11), X + Q(15), Y + Q(11), C_GRAY, w);
+      end;
+    ckPictureBox:
+      begin
+        GBox(dc, X + Q(1), Y + Q(2), X + Q(15), Y + Q(14), C_WHITE, C_GRAY, 0);
+        GEll(dc, X + Q(9), Y + Q(4), X + Q(13), Y + Q(8), C_ORANGE, C_ORANGE);
+        GLine(dc, X + Q(2), Y + Q(13), X + Q(6), Y + Q(8), C_GREEN, w * 2);
+        GLine(dc, X + Q(6), Y + Q(8), X + Q(9), Y + Q(12), C_GREEN, w * 2);
+        GLine(dc, X + Q(9), Y + Q(12), X + Q(11), Y + Q(10), C_GREEN, w * 2);
+        GLine(dc, X + Q(11), Y + Q(10), X + Q(14), Y + Q(13), C_GREEN, w * 2);
+      end;
+    ckMaskedTextBox:
+      begin
+        GBox(dc, X + Q(1), Y + Q(4), X + Q(15), Y + Q(13), C_WHITE, C_GRAY, 0);
+        t := '#';
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, C_BLUE);
+        DrawTextW(dc, PWideChar(t), 1, rt, DT_SINGLELINE or DT_CENTER or DT_VCENTER or DT_NOPREFIX);
+      end;
+    ckCheckedListBox:
+      begin
+        GBox(dc, X + Q(1), Y + Q(2), X + Q(15), Y + Q(14), C_WHITE, C_GRAY, 0);
+        GBox(dc, X + Q(3), Y + Q(4), X + Q(7), Y + Q(8), C_BLUE, C_BLUE, 0);
+        GBox(dc, X + Q(3), Y + Q(9), X + Q(7), Y + Q(13), C_WHITE, C_GRAY, 0);
+        GLine(dc, X + Q(9), Y + Q(6), X + Q(13), Y + Q(6), C_GRAY, w);
+        GLine(dc, X + Q(9), Y + Q(11), X + Q(13), Y + Q(11), C_GRAY, w);
+      end;
+    ckLinkLabel:
+      begin
+        t := 'A';
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, C_BLUE);
+        DrawTextW(dc, PWideChar(t), 1, rt, DT_SINGLELINE or DT_CENTER or DT_VCENTER or DT_NOPREFIX);
+        GLine(dc, X + Q(3), Y + Q(13), X + Q(13), Y + Q(13), C_BLUE, w);
+      end;
+  else
+    begin
+      GBox(dc, X + Q(2), Y + Q(2), X + Q(14), Y + Q(14), C_NONE, C_GRAY, Q(3));
+      GLine(dc, X + Q(8), Y + Q(5), X + Q(8), Y + Q(11), C_GRAY, w);
+      GLine(dc, X + Q(5), Y + Q(8), X + Q(11), Y + Q(8), C_GRAY, w);
+    end;
+  end;
+end;
+
+{ 도구상자 항목: 아이콘 + 이름 }
+procedure DrawToolItem(dis: PDrawItemStruct);
+var
+  rc, rt: TRect;
+  br: HBRUSH;
+  sel: Boolean;
+  k, ki: Integer;
+  nm: UnicodeString;
+  old: HGDIOBJ;
+begin
+  if dis^.itemID = UINT(-1) then Exit;
+  rc := dis^.rcItem;
+  sel := (dis^.itemState and ODS_SELECTED) <> 0;
+  if sel then br := CreateSolidBrush(RGB(204, 228, 247))
+  else br := CreateSolidBrush(RGB(255, 255, 255));
+  FillRect(dis^.hDC, rc, br);
+  DeleteObject(br);
+  if sel then GBox(dis^.hDC, rc.Left, rc.Top, rc.Left + S(3), rc.Bottom, C_BLUE, C_BLUE, 0);
+  k := -2;
+  nm := '';
+  ki := Integer(dis^.itemID);
+  if ki = 0 then
+  begin
+    k := -1;
+    nm := '선택 (포인터)';
+  end
+  else if (ki - 1 >= 0) and (ki - 1 <= High(ToolKinds)) then
+  begin
+    k := Ord(ToolKinds[ki - 1]);
+    nm := KindName[ToolKinds[ki - 1]];
+  end;
+  old := SelectObject(dis^.hDC, FUIFont);
+  if k <> -2 then
+    DrawKindIcon(dis^.hDC, k, rc.Left + S(12), rc.Top + (rc.Bottom - rc.Top - S(16)) div 2, S(16));
+  SetBkMode(dis^.hDC, TRANSPARENT);
+  SetTextColor(dis^.hDC, RGB(32, 32, 32));
+  rt := rc;
+  rt.Left := rc.Left + S(40);
+  DrawTextW(dis^.hDC, PWideChar(nm), Length(nm), rt,
+    DT_SINGLELINE or DT_NOPREFIX or DT_VCENTER or DT_END_ELLIPSIS);
+  SelectObject(dis^.hDC, old);
+end;
+
+{ ---------------------------------------------------------------- 좌표 }
+
+function TitleH: Integer;
+begin
+  Result := S(32);
+end;
+
+function OrgX: Integer;
+begin
+  Result := S(24);
+end;
+
+function OrgY: Integer;
+begin
+  Result := S(24) + TitleH;
+end;
+
+function CompRectPx(const C: TComp): TRect;
+begin
+  Result.Left := OrgX + S(C.Left);
+  Result.Top := OrgY + S(C.Top);
+  Result.Right := Result.Left + S(C.Width);
+  Result.Bottom := Result.Top + S(C.Height);
+end;
+
+function FormRectPx: TRect;
+begin
+  Result.Left := OrgX;
+  Result.Top := OrgY;
+  Result.Right := OrgX + S(Model.Width);
+  Result.Bottom := OrgY + S(Model.Height);
+end;
+
+{ 핸들 번호: 0 좌상 1 상 2 우상 3 좌 4 우 5 좌하 6 하 7 우하 }
+function HandleRect(I: Integer; const R: TRect): TRect;
+var
+  cx, cy, hs: Integer;
+begin
+  hs := S(3);
+  cx := (R.Left + R.Right) div 2;
+  cy := (R.Top + R.Bottom) div 2;
+  case I of
+    0: begin cx := R.Left; cy := R.Top; end;
+    1: cy := R.Top;
+    2: begin cx := R.Right; cy := R.Top; end;
+    3: cx := R.Left;
+    4: cx := R.Right;
+    5: begin cx := R.Left; cy := R.Bottom; end;
+    6: cy := R.Bottom;
+    7: begin cx := R.Right; cy := R.Bottom; end;
+  end;
+  Result.Left := cx - hs;
+  Result.Top := cy - hs;
+  Result.Right := cx + hs + 1;
+  Result.Bottom := cy + hs + 1;
+end;
+
+function HitHandle(const R: TRect; X, Y: Integer; FormOnly: Boolean): Integer;
+var
+  i: Integer;
+  hr: TRect;
+  pt: TPoint;
+begin
+  pt.X := X;
+  pt.Y := Y;
+  for i := 0 to 7 do
+  begin
+    if FormOnly and not (i in [4, 6, 7]) then Continue;
+    hr := HandleRect(i, R);
+    InflateRect(hr, S(2), S(2));
+    if PtInRect(hr, pt) then Exit(i);
+  end;
+  Result := -1;
+end;
+
+function HitComp(X, Y: Integer): Integer;
+var
+  i: Integer;
+  r: TRect;
+  pt: TPoint;
+begin
+  pt.X := X;
+  pt.Y := Y;
+  for i := Model.Count - 1 downto 0 do
+  begin
+    r := CompRectPx(Model.Comps[i]);
+    if PtInRect(r, pt) then Exit(i);
+  end;
+  Result := -1;
+end;
+
+{ ---------------------------------------------------------------- 속성 검사기 }
+
+function BoolStr(B: Boolean): UnicodeString;
+begin
+  if B then Result := 'True' else Result := 'False';
+end;
+
+{ 속성 설명 (설명 영역에 표시). 숫자 범위는 여기에 안내한다. }
+function PropDesc(const K: UnicodeString): UnicodeString;
+begin
+  if K = 'Name' then Result := '컴포넌트 이름. 코드에서 이 이름으로 참조합니다.'
+  else if K = 'Caption' then Result := '표시 텍스트. 종류에 따라 열 이름/탭 이름/입력 마스크로 쓰입니다.'
+  else if K = 'Left' then Result := '폼 왼쪽에서의 거리(px, 0 이상).'
+  else if K = 'Top' then Result := '폼 위쪽에서의 거리(px, 0 이상).'
+  else if K = 'Width' then Result := '너비(px). 컴포넌트는 4 이상, 폼은 40 이상.'
+  else if K = 'Height' then Result := '높이(px). 컴포넌트는 4 이상, 폼은 40 이상.'
+  else if K = 'Checked' then Result := '초기 체크 상태.'
+  else if K = 'Enabled' then Result := 'False 이면 실행 시 비활성(회색) 상태로 시작합니다.'
+  else if K = 'Visible' then Result := 'False 이면 실행 시 숨겨진 상태로 시작합니다.'
+  else if K = 'FontSize' then Result := '글꼴 크기(pt). 0 이면 기본 글꼴, 그 외 6-72.'
+  else if K = 'Value' then Result := '초기 값(0 이상).'
+  else if K = 'Max' then Result := '최대 값(1 이상).'
+  else if K = 'WinClass' then Result := '사용자 컨트롤의 윈도우 클래스 또는 형식 이름.'
+  else if K = 'LibPath' then Result := '사용자 컨트롤이 들어 있는 DLL / 어셈블리 경로.'
+  else if K = 'StyleHex' then Result := '윈도우 스타일(16진수). 비우면 기본값.'
+  else if K = 'Handler' then Result := '이벤트 핸들러 이름. 더블클릭하면 핸들러를 만들거나 소스로 이동합니다.'
+  else if K = 'Type' then Result := '컴포넌트 종류(읽기 전용).'
+  else if K = 'TabOrder' then Result := '탭 순서 = 겹침 순서(읽기 전용). PageUp/PageDown 으로 바꿉니다.'
+  else if K = 'Parent' then Result := '소속 틀 또는 폼(읽기 전용). .NET 백엔드에서 실제 부모가 됩니다.'
+  else Result := '';
+end;
+
+procedure AddRowK(const K, Lb, V: UnicodeString; RK: TRowKind);
+begin
+  SetLength(Rows, Length(Rows) + 1);
+  Rows[High(Rows)].Key := K;
+  Rows[High(Rows)].Lbl := Lb;
+  Rows[High(Rows)].Value := V;
+  Rows[High(Rows)].Desc := PropDesc(K);
+  Rows[High(Rows)].Kind := RK;
+end;
+
+procedure AddRow(const K, Lb, V: UnicodeString);
+begin
+  AddRowK(K, Lb, V, rkNormal);
+end;
+
+procedure AddHeader(const Lb: UnicodeString);
+begin
+  AddRowK('', Lb, '', rkHeader);
+end;
+
+procedure AddReadOnly(const K, Lb, V: UnicodeString);
+begin
+  AddRowK(K, Lb, V, rkReadOnly);
+end;
+
+procedure AddBoolRow(const K, Lb: UnicodeString; B: Boolean);
+begin
+  AddRowK(K, Lb, BoolStr(B), rkBool);
+end;
+
+{ 설명 영역 갱신. RowIdx < 0 이면 기본 안내를 표시한다. }
+procedure UpdateDesc(RowIdx: Integer);
+var
+  t: UnicodeString;
+begin
+  if hDesc = 0 then Exit;
+  if (RowIdx >= 0) and (RowIdx <= High(Rows)) then
+  begin
+    t := Rows[RowIdx].Lbl;
+    if Rows[RowIdx].Desc <> '' then t := t + #13#10 + Rows[RowIdx].Desc;
+  end
+  else if PropTab = 1 then
+    t := '이벤트' + #13#10 + '핸들러 행을 더블클릭하면 핸들러를 만들거나 소스로 이동합니다.'
+  else
+    t := '속성' + #13#10 + '행을 선택하면 설명이 표시됩니다. Boolean 속성은 더블클릭으로 토글됩니다.';
+  SetWindowTextW(hDesc, PWideChar(t));
+end;
+
+{ 컴포넌트를 완전히 감싸는 가장 작은 틀의 이름. 없으면 폼 이름. }
+function ParentName(Idx: Integer): UnicodeString;
+var
+  j, best: Integer;
+  a, bestA: Int64;
+  c, f: TComp;
+begin
+  Result := Model.Name;
+  c := Model.Comps[Idx];
+  best := -1;
+  bestA := 0;
+  for j := 0 to Idx - 1 do
+  begin
+    f := Model.Comps[j];
+    if not KindIsFrame(f.Kind) then Continue;
+    if (c.Left >= f.Left) and (c.Top >= f.Top) and (c.Left + c.Width <= f.Left + f.Width) and
+      (c.Top + c.Height <= f.Top + f.Height) then
+    begin
+      a := Int64(f.Width) * f.Height;
+      if (best < 0) or (a < bestA) then
+      begin
+        best := j;
+        bestA := a;
+      end;
+    end;
+  end;
+  if best >= 0 then Result := Model.Comps[best].Name;
+end;
+
+procedure RefreshObjCombo;
+var
+  sig, nm: UnicodeString;
+  i, want: Integer;
+begin
+  if hObj = 0 then Exit;
+  sig := '';
+  if Model <> nil then
+  begin
+    sig := Model.Name + ': Form';
+    for i := 0 to Model.Count - 1 do
+      sig := sig + #1 + Model.Comps[i].Name + ': ' + KindName[Model.Comps[i].Kind];
+  end;
+  if sig <> ObjSig then
+  begin
+    ObjSig := sig;
+    SendMessageW(hObj, CB_RESETCONTENT, 0, 0);
+    if Model <> nil then
+    begin
+      nm := Model.Name + ': Form';
+      SendMessageW(hObj, CB_ADDSTRING, 0, LPARAM(PWideChar(nm)));
+      for i := 0 to Model.Count - 1 do
+      begin
+        nm := Model.Comps[i].Name + ': ' + KindName[Model.Comps[i].Kind];
+        SendMessageW(hObj, CB_ADDSTRING, 0, LPARAM(PWideChar(nm)));
+      end;
+    end;
+  end;
+  want := -1;
+  if Model <> nil then want := Model.Sel + 1;
+  SendMessageW(hObj, CB_SETCURSEL, WPARAM(want), 0);
+end;
+
+procedure RebuildProps;
+var
+  i, hc: Integer;
+  c: TComp;
+begin
+  SetLength(Rows, 0);
+  if Model <> nil then
+  begin
+    if (Model.Sel < 0) or (Model.Sel > Model.Count - 1) then
+    begin
+      Model.Sel := -1;
+      if PropTab = 1 then
+      begin
+        AddHeader('Events');
+        AddReadOnly('', 'Form events', '폼 자체 이벤트는 코드 생성에 없습니다');
+      end
+      else
+      begin
+        AddHeader('Design');
+        AddRow('Name', 'Name (Form)', Model.Name);
+        AddReadOnly('Type', 'Type', 'Form');
+        AddHeader('Appearance');
+        AddRow('Caption', 'Caption', Model.Caption);
+        AddHeader('Layout');
+        AddRow('Width', 'Width', IntToStr(Model.Width));
+        AddRow('Height', 'Height', IntToStr(Model.Height));
+        AddHeader('Info');
+        hc := 0;
+        for i := 0 to Model.Count - 1 do
+          if Model.Comps[i].Handler <> '' then Inc(hc);
+        AddReadOnly('', 'Components', IntToStr(Model.Count));
+        AddReadOnly('', 'Handlers', IntToStr(hc));
+        AddReadOnly('', 'Backend', Model.Backend);
+      end;
+    end
+    else
+    begin
+      c := Model.Comps[Model.Sel];
+      if PropTab = 1 then
+      begin
+        { 이벤트 탭 }
+        AddHeader('Events');
+        if KindHasEvent(c.Kind) then
+        begin
+          AddReadOnly('', 'Event', KindEventLabel(c.Kind));
+          AddRow('Handler', 'Handler', c.Handler);
+          if c.Handler <> '' then AddReadOnly('', 'Status', '연결됨')
+          else AddReadOnly('', 'Status', '미연결');
+          AddReadOnly('', 'Hint', 'Handler 행 더블클릭: 핸들러 생성/소스 이동');
+        end
+        else
+          AddReadOnly('', 'Event', '이 컴포넌트에는 이벤트가 없습니다');
+      end
+      else
+      begin
+        AddHeader('Design');
+        AddRow('Name', 'Name', c.Name);
+        AddReadOnly('Type', 'Type', KindName[c.Kind]);
+        AddReadOnly('TabOrder', 'Tab order', IntToStr(Model.Sel));
+        AddReadOnly('Parent', 'Parent', ParentName(Model.Sel));
+        AddHeader('Appearance');
+        if KindHasCaption(c.Kind) then
+        begin
+          case c.Kind of
+            ckEdit, ckMemo, ckComboBox, ckRichText, ckLinkLabel: AddRow('Caption', 'Text', c.Caption);
+            ckListView, ckDataGridView: AddRow('Caption', 'Columns (a,b,c)', c.Caption);
+            ckMaskedTextBox: AddRow('Caption', 'Mask', c.Caption);
+            ckTabControl: AddRow('Caption', 'Tabs (a,b,c)', c.Caption);
+            ckCustom: AddRow('Caption', 'Text / ProgID', c.Caption);
+          else
+            AddRow('Caption', 'Caption', c.Caption);
+          end;
+        end;
+        AddRow('FontSize', 'Font size (pt)', IntToStr(c.FontSize));
+        AddHeader('Layout');
+        AddRow('Left', 'Left', IntToStr(c.Left));
+        AddRow('Top', 'Top', IntToStr(c.Top));
+        AddRow('Width', 'Width', IntToStr(c.Width));
+        AddRow('Height', 'Height', IntToStr(c.Height));
+        AddHeader('Behavior');
+        AddBoolRow('Enabled', 'Enabled', c.Enabled);
+        AddBoolRow('Visible', 'Visible', c.Visible);
+        if c.Kind in [ckCheckBox, ckRadioButton] then AddBoolRow('Checked', 'Checked', c.Checked);
+        if KindHasValue(c.Kind) then
+        begin
+          AddHeader('Data');
+          AddRow('Value', 'Value', IntToStr(c.Value));
+          AddRow('Max', 'Max', IntToStr(c.MaxV));
+        end;
+        if c.Kind = ckCustom then
+        begin
+          AddHeader('Custom');
+          AddRow('WinClass', 'Class (.NET/Java: 형식 이름)', c.WinClass);
+          AddRow('LibPath', 'Library (DLL / 어셈블리)', c.LibPath);
+          AddRow('StyleHex', 'Style (16진수)', c.StyleHex);
+        end;
+      end;
+    end;
+  end;
+  RefreshObjCombo;
+  SendMessageW(hProps, LB_RESETCONTENT, 0, 0);
+  for i := 0 to High(Rows) do
+    SendMessageW(hProps, LB_ADDSTRING, 0, LPARAM(i));
+  UpdateDesc(-1);
+end;
+
+procedure Changed;
+begin
+  if Assigned(OnDesignChanged) then OnDesignChanged();
+end;
+
+function ApplyProp(RowIdx: Integer; const T: UnicodeString): Boolean;
+var
+  k, oldName, sfx: UnicodeString;
+  v, idx: Integer;
+  c: ^TComp;
+  tt: UnicodeString;
+begin
+  Result := False;
+  if (Model = nil) or (RowIdx < 0) or (RowIdx > High(Rows)) then Exit;
+  if Rows[RowIdx].Kind in [rkHeader, rkReadOnly] then Exit;
+  k := Rows[RowIdx].Key;
+  tt := Trim(OneLine(T));
+  if Model.Sel < 0 then
+  begin
+    if k = 'Name' then
+    begin
+      if not IsValidIdent(tt) or (Model.IndexOfName(tt) >= 0) then Exit;
+      Model.Name := tt;
+    end
+    else if k = 'Caption' then Model.Caption := tt
+    else if k = 'Width' then
+    begin
+      v := StrToIntDef(tt, -1);
+      if v < 40 then Exit;
+      Model.Width := v;
+    end
+    else if k = 'Height' then
+    begin
+      v := StrToIntDef(tt, -1);
+      if v < 40 then Exit;
+      Model.Height := v;
+    end
+    else Exit;
+  end
+  else
+  begin
+    c := @Model.Comps[Model.Sel];
+    if k = 'Name' then
+    begin
+      idx := Model.IndexOfName(tt);
+      if not IsValidIdent(tt) then Exit;
+      if (idx >= 0) and (idx <> Model.Sel) then Exit;
+      if LowerCase(tt) = LowerCase(Model.Name) then Exit;
+      oldName := c^.Name;
+      sfx := KindEventSuffix(c^.Kind);
+      if c^.Handler = oldName + sfx then c^.Handler := tt + sfx;   { 기본 이름 핸들러는 같이 변경 }
+      c^.Name := tt;
+    end
+    else if k = 'Caption' then c^.Caption := tt
+    else if k = 'Left' then
+    begin
+      v := StrToIntDef(tt, -1);
+      if v < 0 then Exit;
+      c^.Left := v;
+    end
+    else if k = 'Top' then
+    begin
+      v := StrToIntDef(tt, -1);
+      if v < 0 then Exit;
+      c^.Top := v;
+    end
+    else if k = 'Width' then
+    begin
+      v := StrToIntDef(tt, -1);
+      if v < 4 then Exit;
+      c^.Width := v;
+    end
+    else if k = 'Height' then
+    begin
+      v := StrToIntDef(tt, -1);
+      if v < 4 then Exit;
+      c^.Height := v;
+    end
+    else if k = 'Value' then
+    begin
+      v := StrToIntDef(tt, -1);
+      if v < 0 then Exit;
+      c^.Value := v;
+    end
+    else if k = 'Max' then
+    begin
+      v := StrToIntDef(tt, -1);
+      if v < 1 then Exit;
+      c^.MaxV := v;
+    end
+    else if k = 'WinClass' then c^.WinClass := tt
+    else if k = 'LibPath' then c^.LibPath := tt
+    else if k = 'StyleHex' then
+    begin
+      if (tt <> '') and (StrToInt64Def('$' + tt, -1) < 0) then Exit;
+      c^.StyleHex := tt;
+    end
+    else if k = 'Checked' then
+      c^.Checked := (LowerCase(tt) = 'true') or (tt = '1') or (LowerCase(tt) = 'yes')
+    else if k = 'Enabled' then
+      c^.Enabled := (LowerCase(tt) = 'true') or (tt = '1') or (LowerCase(tt) = 'yes')
+    else if k = 'Visible' then
+      c^.Visible := (LowerCase(tt) = 'true') or (tt = '1') or (LowerCase(tt) = 'yes')
+    else if k = 'FontSize' then
+    begin
+      v := StrToIntDef(tt, -1);
+      if (v <> 0) and ((v < 6) or (v > 72)) then Exit;
+      c^.FontSize := v;
+    end
+    else if k = 'Handler' then
+    begin
+      if (tt <> '') and not IsValidIdent(tt) then Exit;
+      c^.Handler := tt;
+    end
+    else Exit;
+  end;
+  Model.Commit;
+  Changed;
+  RebuildProps;
+  InvalidateRect(hSurface, nil, False);
+  Result := True;
+end;
+
+procedure EndEdit(Apply: Boolean);
+var
+  row, n: Integer;
+  buf: UnicodeString;
+begin
+  if EditRow < 0 then Exit;
+  row := EditRow;
+  EditRow := -1;
+  if (row <= High(Rows)) and (Rows[row].Kind = rkBool) then
+  begin
+    n := GetWindowTextLengthW(hPBool);
+    SetLength(buf, n);
+    if n > 0 then GetWindowTextW(hPBool, PWideChar(buf), n + 1);
+  end
+  else
+  begin
+    n := GetWindowTextLengthW(hPEdit);
+    SetLength(buf, n);
+    if n > 0 then GetWindowTextW(hPEdit, PWideChar(buf), n + 1);
+  end;
+  ShowWindow(hPEdit, SW_HIDE);
+  ShowWindow(hPBool, SW_HIDE);
+  SendMessageW(hProps, LB_SETCURSEL, WPARAM(-1), 0);        { 같은 항목을 다시 눌러도 편집되도록 }
+  if Apply then
+  begin
+    if not ApplyProp(row, buf) then MessageBeep(MB_ICONEXCLAMATION);
+  end;
+  SetFocus(hSurface);
+end;
+
+procedure BeginEdit(RowIdx: Integer);
+var
+  r: TRect;
+  pt: TPoint;
+  colX: Integer;
+begin
+  EndEdit(True);
+  if (RowIdx < 0) or (RowIdx > High(Rows)) then Exit;
+  UpdateDesc(RowIdx);
+  if Rows[RowIdx].Kind in [rkHeader, rkReadOnly] then Exit;   { 선택/편집 불가, 설명만 표시 }
+  SendMessageW(hProps, LB_GETITEMRECT, RowIdx, LPARAM(@r));
+  colX := (r.Right - r.Left) * 42 div 100;
+  pt.X := r.Left + colX;
+  pt.Y := r.Top;
+  MapWindowPoints(hProps, hParentWnd, pt, 1);
+  EditRow := RowIdx;
+  if Rows[RowIdx].Kind = rkBool then
+  begin
+    if Rows[RowIdx].Value = 'True' then SendMessageW(hPBool, CB_SETCURSEL, 0, 0)
+    else SendMessageW(hPBool, CB_SETCURSEL, 1, 0);
+    MoveWindow(hPBool, pt.X, pt.Y, r.Right - r.Left - colX, S(160), True);
+    ShowWindow(hPBool, SW_SHOW);
+    SetFocus(hPBool);
+  end
+  else
+  begin
+    SetWindowTextW(hPEdit, PWideChar(Rows[RowIdx].Value));
+    MoveWindow(hPEdit, pt.X, pt.Y, r.Right - r.Left - colX, r.Bottom - r.Top, True);
+    ShowWindow(hPEdit, SW_SHOW);
+    SetFocus(hPEdit);
+    SendMessageW(hPEdit, EM_SETSEL, 0, -1);
+  end;
+end;
+
+procedure DesignerDrawItem(dis: PDrawItemStruct);
 var
   idx, colX: Integer;
   br: HBRUSH;

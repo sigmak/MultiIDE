@@ -2,7 +2,7 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-> **Status: development resumed — stage 15, version 0.15.0**
+> **Status: development resumed — stage 15, version 0.15.1**
 > This project was paused at stage 5 and is now being developed again. It is not a finished product.
 > Please check the known limitations in [11. Current limitations](#11-current-limitations-next-steps) first.
 
