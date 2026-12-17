@@ -28,7 +28,7 @@ const
   IDM_NEXTERR = 145;
   IDM_SETEXE = 161;  IDM_RELOAD = 162;
   IDM_ABOUT = 181;
-  IDM_NEWFORM = 107;  IDM_NEWPROJ = 199;  IDM_ADDFILE = 198;  IDM_TOGGLE = 163;  IDM_PACK = 146;
+  IDM_NEWFORM = 107;  IDM_NEWPROJ = 199;  IDM_ADDFILE = 198;  IDM_OPENPROJ = 197;  IDM_TOGGLE = 163;  IDM_PACK = 146;
   IDM_REGSVR = 164;  IDM_OCXINFO = 165;  IDM_NETTYPES = 166;
   IDM_AUTOC_TOGGLE = 167;
   IDM_CALLTIP_TOGGLE = 168;
@@ -614,7 +614,7 @@ begin
 end;
 
 function PickFile(Save: Boolean; const Filter, DefExt, InitName: UnicodeString;
-  out Path: UnicodeString): Boolean;
+  out Path: UnicodeString; const InitDir: UnicodeString = ''; const Title: UnicodeString = ''): Boolean;
 var
   ofn: OPENFILENAMEW;
   buf: array[0..1023] of WideChar;
@@ -631,6 +631,8 @@ begin
   ofn.lpstrFile := @buf[0];
   ofn.nMaxFile := Length(buf);
   ofn.lpstrDefExt := PWideChar(DefExt);
+  if InitDir <> '' then ofn.lpstrInitialDir := PWideChar(InitDir);
+  if Title <> '' then ofn.lpstrTitle := PWideChar(Title);
   if Save then
     ofn.Flags := OFN_OVERWRITEPROMPT or OFN_PATHMUSTEXIST or OFN_HIDEREADONLY
   else
@@ -642,15 +644,38 @@ end;
 
 function OpenFilter: UnicodeString;
 begin
-  Result := '지원하는 소스 파일' + #0 + AllExtsFilter + ';*.mfm;*.mproj' + #0 + '모든 파일 (*.*)' + #0 + '*.*' + #0 + #0;
+  Result := '지원하는 소스 파일' + #0 + AllExtsFilter + ';*.mfm' + #0 + '모든 파일 (*.*)' + #0 + '*.*' + #0 + #0;
 end;
 
+function ProjectFilter: UnicodeString;
+begin
+  Result := 'MultiIDE 프로젝트 (*.mproj)' + #0 + '*.mproj' + #0 + '모든 파일 (*.*)' + #0 + '*.*' + #0 + #0;
+end;
+
+{ 파일 > 파일 열기: 프로젝트와 무관하게 소스 파일 하나를 탭으로 연다 }
 procedure DoOpenDialog;
 var
   p: UnicodeString;
 begin
-  if PickFile(False, OpenFilter, '', '', p) then
+  if PickFile(False, OpenFilter, '', '', p, '', '파일 열기') then
     OpenFile(p);
+end;
+
+{ 파일 > 프로젝트 열기: .mproj 를 골라 프로젝트의 Main 파일을 연다 }
+procedure DoOpenProject;
+var
+  p: UnicodeString;
+begin
+  if PickFile(False, ProjectFilter, 'mproj', '', p,
+    Settings.Get('Project', 'Root', 'C:\MultiIDE_Projects'), '프로젝트 열기') then
+  begin
+    if LowerCase(ExtOf(p)) <> 'mproj' then
+    begin
+      Msg('프로젝트 파일(.mproj)을 선택하세요:' + #13#10 + p, MB_OK or MB_ICONINFORMATION);
+      Exit;
+    end;
+    OpenFile(p);
+  end;
 end;
 
 { ---------------------------------------------------------------- 폼 디자이너 문서 }
@@ -4391,7 +4416,10 @@ begin
   AddItem(m, IDM_NEW, '새 파일(&N)' + #9 + 'Ctrl+N');
   AddItem(m, IDM_NEWFORM, '새 폼(&F)' + #9 + 'Ctrl+Shift+N');
   AddItem(m, IDM_TOGGLE, '폼/소스 전환(&D)' + #9 + 'F12');
-  AddItem(m, IDM_OPEN, '열기(&O)...' + #9 + 'Ctrl+O');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
+  AddItem(m, IDM_OPENPROJ, '프로젝트 열기(&J)...' + #9 + 'Ctrl+Shift+O');
+  AddItem(m, IDM_OPEN, '파일 열기(&O)...' + #9 + 'Ctrl+O');
+  AppendMenuW(m, MF_SEPARATOR, 0, nil);
   AddItem(m, IDM_SAVE, '저장(&S)' + #9 + 'Ctrl+S');
   AddItem(m, IDM_SAVEAS, '다른 이름으로 저장(&A)...');
   AddItem(m, IDM_CLOSE, '탭 닫기(&C)' + #9 + 'Ctrl+W');
@@ -4459,7 +4487,7 @@ end;
 
 procedure MakeAccel;
 var
-  a: array[0..26] of ACCEL;
+  a: array[0..27] of ACCEL;
   procedure A1(i: Integer; Virt: Byte; Key, Cmd: Word);
   begin
     a[i].fVirt := Virt or FVIRTKEY;
@@ -4494,6 +4522,7 @@ begin
   A1(24, FALT, VK_F2, IDM_BM_TOGGLE);
   A1(25, 0, VK_F2, IDM_BM_NEXT);
   A1(26, FSHIFT, VK_F2, IDM_BM_PREV);
+  A1(27, FCONTROL or FSHIFT, Ord('O'), IDM_OPENPROJ);
   hAccel := CreateAcceleratorTable(a[0], Length(a));
 end;
 
@@ -4585,6 +4614,7 @@ begin
     IDM_ADDFILE: DoAddFile;
     IDM_NEW: NewFile;
     IDM_OPEN: DoOpenDialog;
+    IDM_OPENPROJ: DoOpenProject;
     IDM_SAVE: SaveDoc(Cur, False);
     IDM_SAVEAS: SaveDoc(Cur, True);
     IDM_CLOSE: CloseDoc(Cur);
@@ -4730,7 +4760,7 @@ begin
     WM_DRAWITEM:
       begin
         if WP = ID_OUT then DrawOutItem(PDrawItemStruct(LP))
-        else if WP = ID_DS_PROPS then DesignerDrawItem(PDrawItemStruct(LP));
+        else if (WP = ID_DS_PROPS) or (WP = ID_DS_TOOL) then DesignerDrawItem(PDrawItemStruct(LP));
         Result := 1;
         Exit;
       end;
