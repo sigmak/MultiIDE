@@ -41,6 +41,7 @@ type
     DebugExeName: UnicodeString;          { 디버거 실행 파일명 (gdb.exe 등) }
     DebugCandidates: UnicodeString;       { 디버거 후보 경로 ({exedir}/{exeroot} 치환 가능) }
     DebugExePath: UnicodeString;          { 확인된 디버거 경로 }
+    Icon: UnicodeString;                  { 컴파일러별 아이콘 (templates 기준 상대 경로, {icon} 치환) }
   end;
 
 var
@@ -130,6 +131,7 @@ begin
   Result.DebugExeName := Ini.Get(S, 'DebugExe', '');
   Result.DebugCandidates := Ini.Get(S, 'DebugCandidates', '');
   Result.DebugExePath := '';
+  Result.Icon := Ini.Get(S, 'Icon', '');
   SetLength(Result.Styles, 0);
   ParseStyles(Ini.Get(S, 'Style.Comment', ''), KIND_COMMENT, Result);
   ParseStyles(Ini.Get(S, 'Style.Number', ''), KIND_NUMBER, Result);
@@ -286,7 +288,7 @@ begin
   Result := DirOf(FilePath) + '\' + BaseOf(FilePath) + '.exe';
 end;
 
-// 자리표시자 치환: exe, exedir, exeroot, appdir, file, dir, name, out (중괄호로 감쌈)
+// 자리표시자 치환: exe, exedir, exeroot, appdir, icon, file, dir, name, out (중괄호로 감쌈)
 function ExpandCmd(const Tpl: UnicodeString; const P: TProfile;
   const FilePath: UnicodeString; const AFlags: UnicodeString): UnicodeString;
 var
@@ -297,6 +299,10 @@ begin
   Result := Tpl;
   Result := UnicodeStringReplace(Result, '{flags}', AFlags, [rfReplaceAll, rfIgnoreCase]);
   Result := UnicodeStringReplace(Result, '{appdir}', ProfileAppDir, [rfReplaceAll, rfIgnoreCase]);
+  if P.Icon <> '' then
+    Result := UnicodeStringReplace(Result, '{icon}', ProfileAppDir + '\templates\' + P.Icon, [rfReplaceAll, rfIgnoreCase])
+  else
+    Result := UnicodeStringReplace(Result, '{icon}', '', [rfReplaceAll, rfIgnoreCase]);
   Result := UnicodeStringReplace(Result, '{exeroot}', exeroot, [rfReplaceAll, rfIgnoreCase]);
   Result := UnicodeStringReplace(Result, '{exedir}', exedir, [rfReplaceAll, rfIgnoreCase]);
   Result := UnicodeStringReplace(Result, '{exe}', P.ExePath, [rfReplaceAll, rfIgnoreCase]);
@@ -399,7 +405,12 @@ begin
     if (((Length(low) >= 3) and (Copy(low, Length(low) - 2, 3) = '.rc')) or
         ((Length(low) >= 4) and (Copy(low, Length(low) - 3, 4) = '.res'))) and
        not FileExists(val) then
-      DropToken
+    begin
+      { cobc 의 -Q "...res" 형태는 -Q 까지 함께 지워야 다음 인자를 먹지 않는다 }
+      if (tstart > 3) and (Copy(Result, tstart - 3, 3) = '-Q ') then
+        tstart := tstart - 3;
+      DropToken;
+    end
     else
       i := vend;
   end;

@@ -2,7 +2,7 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-> **상태: 개발 재개 — 13단계, 버전 0.13.1**
+> **상태: 개발 재개 — 14단계, 버전 0.14.0**
 > 5단계까지 중단됐던 프로젝트를 다시 이어서 개발 중입니다. 완성된 제품은 아닙니다.
 > 알려진 한계는 [11. 현재 한계](#11-현재-한계-다음-단계)를 먼저 확인하세요.
 
@@ -219,7 +219,7 @@ build.bat debug    (디버그)
 
 ### 앱 아이콘
 
-폼으로 만든 GUI 프로그램은 창 아이콘과 exe 파일 아이콘이 같은 아이콘(`templates/app.ico`)으로 표시됩니다.
+기본 제공 컴파일러 10개 모두 고유 아이콘(`templates/icons/*.ico`, 16~256px 멀티사이즈, 각 언어/컴파일러의 공식 로고 형태)이 있습니다. 폼으로 만든 GUI 프로그램은 그 컴파일러의 아이콘이 창 아이콘과 exe 파일 아이콘 양쪽에 표시되고, g95와 OpenCOBOL/GnuCOBOL 콘솔 프로그램도 exe에 컴파일러 아이콘이 붙습니다.
 
 | 컴파일러 | exe 아이콘 | 창 아이콘 |
 |---|---|---|
@@ -227,13 +227,15 @@ build.bat debug    (디버그)
 | FreeBASIC | 빌드 명령에 `app.rc` 추가(fbc가 리소스 컴파일) | `LoadIcon(..., 1)` |
 | BCC 5.5 (C) | 빌드 명령에 `app.res` 추가 | `LoadIcon(hInst, MAKEINTRESOURCE(1))` |
 | gfortran | 빌드 명령에 `app.res` 추가(MinGW ld가 링크) | `LoadIconW(..., 1)` |
-| C# / VB.NET | `/win32icon:templates\app.ico` (콘솔 빌드에도 붙음) | exe에 박힌 아이콘을 `Icon.ExtractAssociatedIcon`으로 읽어 폼에 설정 |
-| Java | 배포용 exe(jpackage) `--icon app.ico` | `app.png`를 `setIconImage`로 설정 (배포 시 jar에도 포함) |
-| Python | 배포용 exe(PyInstaller) `--icon app.ico` | 소스 옆 `app.ico`를 `iconbitmap`으로 설정 (배포 시 `--add-data`로 포함) |
-| g95 / OpenCOBOL | 제외 — 폼(GUI) 지원이 없고, 구형 도구 경유 리소스 링크가 검증되지 않았습니다 | 해당 없음 |
+| g95 | 빌드 명령에 `templates/icons/g95.res` 추가(MinGW 링커) | 해당 없음(콘솔 전용) |
+| C# / VB.NET | `/win32icon:"{icon}"` — 프로필 `Icon=` 키의 `csharp.ico`/`vbnet.ico` (콘솔 빌드에도 붙음) | exe에 박힌 아이콘을 `Icon.ExtractAssociatedIcon`으로 읽어 폼에 설정 |
+| Java | 배포용 exe(jpackage) `--icon java.ico` | `app.png`(`icons/java.png` 복사본)를 `setIconImage`로 설정 (배포 시 jar에도 포함) |
+| Python | 배포용 exe(PyInstaller) `--icon python.ico` | 소스 옆 `app.ico`를 `iconbitmap`으로 설정 (배포 시 `python.ico`를 `--add-data`로 포함) |
+| OpenCOBOL / GnuCOBOL | cobc `-Q`로 링크 단계에 `templates/icons/cobol.res` 전달 | 해당 없음(콘솔 전용) |
 
-- 아이콘 원본은 `templates/app.ico`(16~256px 멀티사이즈) 하나입니다. 바꾸려면 이 파일을 교체하고, `app.res`/`appstyles.res`를 다시 만드세요: `windres -O res -i app.rc -o app.res`, `windres -O res -i appstyles.rc -o appstyles.res` (templates 폴더에서 실행, MinGW의 windres 또는 llvm-windres). Java 창 아이콘용 `templates/app.png`도 같은 그림으로 교체하세요.
-- 폼 소스를 동기화할 때 필요한 파일(`appstyles.res`/`app.rc`+`app.ico`/`app.res`/`app.png`/`app.ico`)이 소스 폴더로 자동 복사됩니다. 아이콘 파일이 없으면 빌드 명령에서 아이콘 인자를 자동으로 빼므로 빌드는 깨지지 않습니다.
+- 아이콘 원본은 `templates/icons/`에 컴파일러별로 있습니다(`fpc.ico`, `freebasic.ico`, `bcc.ico`, `g95.ico`, `gfortran.ico`, `java.ico`+`java.png`, `python.ico`, `cobol.ico`, `csharp.ico`, `vbnet.ico`). 프로필 `Icon=` 키(`{icon}` 자리표시자)로 선택됩니다. 바꾸려면 해당 파일을 교체하고 같은 폴더에서 리소스를 다시 만드세요: `windres -O res -i fpc-appstyles.rc -o fpc-appstyles.res`, `windres -O res -i bcc.rc -o bcc.res`, `windres -O res -i gfortran.rc -o gfortran.res`, `windres -O res -i g95.rc -o g95.res`, `windres -O res -i cobol.rc -o cobol.res` (MinGW windres 또는 llvm-windres).
+- 폼 소스를 동기화할 때 컴파일러별 파일(`appstyles.res`/`app.rc`+`app.ico`/`app.res`/`app.png`/`app.ico` 이름으로 복사)이 소스 폴더로 자동 복사됩니다. 아이콘 파일이 없으면 빌드 명령에서 아이콘 인자를 자동으로 빼므로 빌드는 깨지지 않습니다.
+- 아이콘 출처: C#, VB.NET, Java, Python, C++(BCC), Fortran, COBOL 로고는 [devicon](https://github.com/devicons/devicon)(MIT, © 2015 konpa)이며, COBOL 워드마크는 작은 크기에서도 보이도록 남색 타일에 흰색으로 배치했습니다. g95는 통용되는 자체 로고가 없어 Fortran “F” 타일(fortran-lang 로고, MIT)을 황갈색으로 바꾸고 “95” 배지를 붙여 gfortran과 구분했습니다. FPC 치타 발바닥 마크는 [Simple Icons](https://github.com/simple-icons/simple-icons)(CC0 1.0 파일), FreeBASIC 말 로고는 Andre Victor의 [Fblogo.gif](https://commons.wikimedia.org/wiki/File:Fblogo.gif)(CC BY-SA 3.0)를 가공했습니다. 모든 로고는 각 소유자의 상표이며, 컴파일러 식별 용도로만 사용합니다. 보증을 의미하지 않습니다.
 - 탐색기 아이콘 캐시 때문에 이미 있던 exe는 아이콘이 바로 안 바뀔 수 있습니다. 파일 이름을 바꾸거나 탐색기를 다시 시작하면 반영됩니다.
 
 ## 6. 시작 화면과 정보 창
@@ -407,7 +409,7 @@ Java 프로필은 **jdb**로 디버깅할 수 있습니다.
 | `samples/` | 언어별 폼 샘플(`.mfm`), COBOL 콘솔 샘플, 디버거 테스트 샘플 |
 | `docs/` | 설계 검토 문서 |
 | `README.md`, `README.ko.md` | 영어(기본)/한국어 README |
-| `templates/` | 앱 아이콘(`app.ico`/`app.png`)과 생성 프로그램용 리소스(`app.rc`/`app.res`, `appstyles.rc`/`appstyles.res`) |
+| `templates/` | 컴파일러별 앱 아이콘(`icons/*.ico`, `icons/java.png`)과 생성 프로그램용 리소스(`icons/*.rc`/`icons/*.res`, `appstyles.manifest`) |
 | `app.rc`, `app.manifest`, `app.res` | MultiIDE 자체의 매니페스트 리소스 |
 
 `app.res`와 `templates/appstyles.res`는 각각 옆의 `.rc`/`.manifest`에서 만든

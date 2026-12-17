@@ -714,23 +714,25 @@ begin
   cp := CodePathFor(Idx);
   if cp = '' then Exit;
   Docs[Idx].CodePath := cp;
-  { 앱 아이콘/리소스 파일을 소스 옆으로 복사한다 (templates\app.ico 가 원본).
+  { 컴파일러별 아이콘/리소스 파일을 소스 옆으로 복사한다 (templates\icons 가 원본).
     리소스 파일(.res/.rc)은 옛 파일이 남아 아이콘이 안 들어가는 일을 막기 위해
     항상 덮어쓰고, 아이콘 원본(.ico/.png)은 프로젝트별 아이콘을 지킬 수 있게
     이미 있으면 그대로 둔다 }
   if f.Backend = GEN_FPC then
-    CopyFileW(PWideChar(AppDir + 'templates\appstyles.res'), PWideChar(DirOf(cp) + '\appstyles.res'), False)
+    CopyFileW(PWideChar(AppDir + 'templates\icons\fpc-appstyles.res'), PWideChar(DirOf(cp) + '\appstyles.res'), False)
   else if f.Backend = GEN_FB then
   begin
-    CopyFileW(PWideChar(AppDir + 'templates\app.rc'), PWideChar(DirOf(cp) + '\app.rc'), False);
-    CopyFileW(PWideChar(AppDir + 'templates\app.ico'), PWideChar(DirOf(cp) + '\app.ico'), True);
+    CopyFileW(PWideChar(AppDir + 'templates\icons\freebasic.rc'), PWideChar(DirOf(cp) + '\app.rc'), False);
+    CopyFileW(PWideChar(AppDir + 'templates\icons\freebasic.ico'), PWideChar(DirOf(cp) + '\app.ico'), True);
   end
-  else if (f.Backend = GEN_C) or (f.Backend = GEN_F90) then
-    CopyFileW(PWideChar(AppDir + 'templates\app.res'), PWideChar(DirOf(cp) + '\app.res'), False)
+  else if f.Backend = GEN_C then
+    CopyFileW(PWideChar(AppDir + 'templates\icons\bcc.res'), PWideChar(DirOf(cp) + '\app.res'), False)
+  else if f.Backend = GEN_F90 then
+    CopyFileW(PWideChar(AppDir + 'templates\icons\gfortran.res'), PWideChar(DirOf(cp) + '\app.res'), False)
   else if f.Backend = GEN_JAVA then
-    CopyFileW(PWideChar(AppDir + 'templates\app.png'), PWideChar(DirOf(cp) + '\app.png'), True)
+    CopyFileW(PWideChar(AppDir + 'templates\icons\java.png'), PWideChar(DirOf(cp) + '\app.png'), True)
   else if f.Backend = GEN_PY then
-    CopyFileW(PWideChar(AppDir + 'templates\app.ico'), PWideChar(DirOf(cp) + '\app.ico'), True);
+    CopyFileW(PWideChar(AppDir + 'templates\icons\python.ico'), PWideChar(DirOf(cp) + '\app.ico'), True);
   prev := Cur;
   ci := FindDoc(cp);
   if ci >= 0 then

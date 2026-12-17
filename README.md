@@ -2,7 +2,7 @@
 
 [English](README.md) | [한국어](README.ko.md)
 
-> **Status: development resumed — stage 13, version 0.13.1**
+> **Status: development resumed — stage 14, version 0.14.0**
 > This project was paused at stage 5 and is now being developed again. It is not a finished product.
 > Please check the known limitations in [11. Current limitations](#11-current-limitations-next-steps) first.
 
@@ -220,7 +220,7 @@ All generated code emits non-ASCII characters such as Korean as `\uXXXX`/UTF-16 
 
 ### Application icon
 
-GUI programs made with forms show the same icon (`templates/app.ico`) as the window icon and the exe file icon.
+Each of the 10 bundled compilers has its own icon (`templates/icons/*.ico`, 16–256px multi-size, the recognised logo of each language/compiler). A GUI program made with forms shows that compiler's icon as both the window icon and the exe file icon; console programs from g95 and OpenCOBOL/GnuCOBOL also get their compiler icon on the exe.
 
 | Compiler | Exe icon | Window icon |
 |---|---|---|
@@ -228,13 +228,15 @@ GUI programs made with forms show the same icon (`templates/app.ico`) as the win
 | FreeBASIC | `app.rc` added to the build command (fbc compiles the resource) | `LoadIcon(..., 1)` |
 | BCC 5.5 (C) | `app.res` added to the build command | `LoadIcon(hInst, MAKEINTRESOURCE(1))` |
 | gfortran | `app.res` added to the build command (MinGW ld links it) | `LoadIconW(..., 1)` |
-| C# / VB.NET | `/win32icon:templates\app.ico` (also attached to console builds) | Reads the icon embedded in the exe with `Icon.ExtractAssociatedIcon` and sets it on the form |
-| Java | Distributable exe (jpackage) `--icon app.ico` | Sets `app.png` via `setIconImage` (also included in the jar when packaging) |
-| Python | Distributable exe (PyInstaller) `--icon app.ico` | Sets `app.ico` next to the source via `iconbitmap` (included with `--add-data` when packaging) |
-| g95 / OpenCOBOL | Excluded — no form (GUI) support, and resource linking via the old tools is unverified | n/a |
+| g95 | `templates/icons/g95.res` added to the build command (MinGW linker) | n/a (console only) |
+| C# / VB.NET | `/win32icon:"{icon}"` — `csharp.ico` / `vbnet.ico` from the profile `Icon=` key (also attached to console builds) | Reads the icon embedded in the exe with `Icon.ExtractAssociatedIcon` and sets it on the form |
+| Java | Distributable exe (jpackage) `--icon java.ico` | Sets `app.png` (copied from `icons/java.png`) via `setIconImage` (also included in the jar when packaging) |
+| Python | Distributable exe (PyInstaller) `--icon python.ico` | Sets `app.ico` next to the source via `iconbitmap` (`python.ico` included with `--add-data` when packaging) |
+| OpenCOBOL / GnuCOBOL | `templates/icons/cobol.res` passed to the link phase with cobc `-Q` | n/a (console only) |
 
-- The icon source is the single file `templates/app.ico` (16–256px multi-size). To change it, replace this file and rebuild `app.res`/`appstyles.res`: `windres -O res -i app.rc -o app.res`, `windres -O res -i appstyles.rc -o appstyles.res` (run in the templates folder, with MinGW windres or llvm-windres). Also replace `templates/app.png`, used for the Java window icon, with the same artwork.
-- When form source is synchronized, the needed files (`appstyles.res`/`app.rc`+`app.ico`/`app.res`/`app.png`/`app.ico`) are copied to the source folder automatically. If an icon file is missing, the icon arguments are removed from the build command automatically, so the build does not break.
+- Icon sources live in `templates/icons/` (`fpc.ico`, `freebasic.ico`, `bcc.ico`, `g95.ico`, `gfortran.ico`, `java.ico`+`java.png`, `python.ico`, `cobol.ico`, `csharp.ico`, `vbnet.ico`), selected per profile by the `Icon=` key (`{icon}` placeholder). To change one, replace that file and rebuild the matching resource in the same folder: `windres -O res -i fpc-appstyles.rc -o fpc-appstyles.res`, `windres -O res -i bcc.rc -o bcc.res`, `windres -O res -i gfortran.rc -o gfortran.res`, `windres -O res -i g95.rc -o g95.res`, `windres -O res -i cobol.rc -o cobol.res` (MinGW windres or llvm-windres).
+- When form source is synchronized, the needed per-compiler files (copied as `appstyles.res`/`app.rc`+`app.ico`/`app.res`/`app.png`/`app.ico`) are copied to the source folder automatically. If an icon file is missing, the icon arguments are removed from the build command automatically, so the build does not break.
+- Icon artwork: C#, VB.NET, Java, Python, C++ (BCC), Fortran and COBOL logos are from [devicon](https://github.com/devicons/devicon) (MIT, © 2015 konpa), with the COBOL wordmark placed in white on a navy tile for small-size legibility; g95 has no widely used logo of its own, so its icon adapts the Fortran “F” tile (fortran-lang logo, MIT) in burnt orange with a “95” badge to distinguish it from gfortran; the FPC cheetah-paw mark is from [Simple Icons](https://github.com/simple-icons/simple-icons) (CC0 1.0 file); the FreeBASIC horse is adapted from [Fblogo.gif](https://commons.wikimedia.org/wiki/File:Fblogo.gif) by Andre Victor (CC BY-SA 3.0). All logos are trademarks of their respective owners and are used only to identify each compiler; no endorsement is implied.
 - Because of the Explorer icon cache, an existing exe may not show the new icon immediately. Renaming the file or restarting Explorer applies it.
 
 ## 6. Splash screen and About window
@@ -408,7 +410,7 @@ line count jumps to the last line.
 | `samples/` | Per-language form samples (`.mfm`), COBOL console sample, debugger test samples |
 | `docs/` | Design review documents |
 | `README.md`, `README.ko.md` | English (default) / Korean README |
-| `templates/` | App icon (`app.ico`/`app.png`) and resources for generated programs (`app.rc`/`app.res`, `appstyles.rc`/`appstyles.res`) |
+| `templates/` | Per-compiler app icons (`icons/*.ico`, `icons/java.png`) and resources for generated programs (`icons/*.rc`/`icons/*.res`, `appstyles.manifest`) |
 | `app.rc`, `app.manifest`, `app.res` | MultiIDE's own manifest resource |
 
 `app.res` and `templates/appstyles.res` are precompiled resources built from the

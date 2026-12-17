@@ -860,7 +860,10 @@ begin
   L(s, 'root.geometry(''' + IntToStr(M.Width) + 'x' + IntToStr(M.Height) + ''')');
   L(s, 'try:');
   L(s, '    import os');
-  L(s, '    root.iconbitmap(os.path.join(os.path.dirname(os.path.abspath(__file__)), ''app.ico''))');
+  L(s, '    _d = os.path.dirname(os.path.abspath(__file__))');
+  L(s, '    _i = os.path.join(_d, ''app.ico'')');
+  L(s, '    if not os.path.exists(_i): _i = os.path.join(_d, ''python.ico'')');
+  L(s, '    root.iconbitmap(_i)');
   L(s, 'except Exception:');
   L(s, '    pass');
   L(s);
