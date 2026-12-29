@@ -18,8 +18,10 @@ Delphi 스타일의 **Windows 전용** 경량 IDE입니다. 하나의 에디터�
 - **지원 컴파일러**: FPC, FreeBASIC, Borland C/C++ 5.5, g95, gfortran,
   OpenCOBOL/GnuCOBOL, Java(JDK), Python 3, C#/.NET Framework, VB.NET/.NET Framework
 
-순수 Win32 API로 작성했고(Free Pascal, LCL 없음) 에디터는 Scintilla를 사용합니다.
-프로젝트 개념 없이 **현재 파일 하나**를 컴파일하는 방식입니다.
+순수 Win32 API(Free Pascal, LCL 없음)로 작성했고 에디터는
+Scintilla입니다. 새 프로젝트 마법사로 `.mproj` 프로젝트 파일과
+src/obj/bin 하위 폴더를 갖춘 프로젝트 폴더를 만들 수 있고,
+파일 하나만 열어 컴파일하는 방식도 그대로 쓸 수 있습니다.
 
 ## 빠른 시작
 
@@ -413,9 +415,9 @@ Java 프로필은 **jdb**로 디버깅할 수 있습니다.
 
 ## 11. 현재 한계 (다음 단계)
 
-- 프로젝트 개념 없이 **현재 파일 하나**(폼이면 대응하는 소스)를 컴파일합니다.
+- 빌드는 프로젝트의 메인 파일(또는 현재 파일 하나)을 컴파일합니다.
+  여러 소스 파일을 한 번에 묶는 다중 파일 빌드는 아직 제한적입니다.
 - 틀(GroupBox/Panel)은 안쪽 컴포넌트를 부모로 담지 않습니다. 정렬(맞춤)/같은 크기 맞추기 명령은 아직 없습니다.
-- 여러 소스 파일을 묶는 프로젝트 개념이 없습니다(C, FreeBASIC, Fortran의 다중 파일 빌드).
 - **VB.NET 생성기는 컴파일러(`vbc`)가 없는 환경에서 작성되어 컴파일 검증을 하지 못했습니다.** 오류가 나면 알려 주세요. (C#은 Mono의 `mcs`로 컴파일·실행까지 확인했습니다.)
 - BCC 5.5는 mingw gcc(C89)로 검증했고, 공용 컨트롤(`commctrl.h`)을 쓰는 코드는 BCC 5.5의 `import32.lib`에 `comctl32`가 포함된 환경을 가정합니다.
 - 이번 단계의 PowerShell 도구(OCX 정보 조회, .NET 컨트롤 찾기)와 시작 화면/정보 창은 이 환경에서 실행해 보지 못했습니다.

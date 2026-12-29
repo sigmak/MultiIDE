@@ -19,8 +19,10 @@ with each language's real compiler.
 - **Supported compilers**: FPC, FreeBASIC, Borland C/C++ 5.5, g95, gfortran,
   OpenCOBOL/GnuCOBOL, Java (JDK), Python 3, C#/.NET Framework, VB.NET/.NET Framework
 
-Written in pure Win32 API (Free Pascal, no LCL), with Scintilla as the editor.
-There is no project concept; it compiles **the current single file**.
+Written in pure Win32 API (Free Pascal, no LCL), with Scintilla as
+the editor. A new-project wizard creates a project folder with a
+`.mproj` project file and `src`/`obj`/`bin` subfolders; single
+files can still be opened and compiled on their own.
 
 ## Quick start
 
@@ -414,9 +416,10 @@ line count jumps to the last line.
 
 ## 11. Current limitations (next steps)
 
-- Without a project concept, it compiles **the current single file** (for a form, the corresponding source).
+- Builds compile the project's main file (or the current single
+  file); bundling many source files into one multi-file build is
+  still limited.
 - Frames (GroupBox/Panel) do not contain inner components as parents. There are no align (snap)/make-same-size commands yet.
-- There is no project concept for bundling multiple source files (multi-file builds for C, FreeBASIC, Fortran).
 - **The VB.NET generator was written in an environment without a compiler (`vbc`) and has not been compile-verified.** Please report any errors. (C# was verified up to compilation and execution with Mono's `mcs`.)
 - BCC 5.5 was verified with mingw gcc (C89), and code using common controls (`commctrl.h`) assumes an environment where BCC 5.5's `import32.lib` includes `comctl32`.
 - This stage's PowerShell tools (OCX info lookup, .NET control finder) and the splash/About windows could not be run in this environment.
